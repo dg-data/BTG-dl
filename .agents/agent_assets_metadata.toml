@@ -18,3 +18,9 @@ id = "FKA71ymXrN1x96jX8Xf8O"
 uri = "file://hozzajarulo_nyilatkozat_v3.pdf"
 type = "pdf"
 title = "Hozzájáruló nyilatkozat — végleges (javított)"
+
+[[outputs]]
+id = "YgRa_pU1dvvsWWo9HSICr"
+uri = "file://hozzajarulo_nyilatkozat_final.pdf"
+type = "pdf"
+title = "Hozzájáruló nyilatkozat — kész"
