@@ -5,4 +5,10 @@ generated = []
 id = "6hoHpzBJ1hVlxBjG_Ydu1"
 uri = "file://hozzajarulo_nyilatkozat_universal.pdf"
 type = "pdf"
-title = "Hozzájáruló nyilatkozat — univerzális PDF"
+title = "Hozzájáruló nyilatkozat — végleges"
+
+[[outputs]]
+id = "1FDmdOIs9AwNNKdLelyA3"
+uri = "file://hozzajarulo_nyilatkozat_vegleges.pdf"
+type = "pdf"
+title = "Hozzájáruló nyilatkozat — végleges"
