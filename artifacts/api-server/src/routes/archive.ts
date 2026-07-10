@@ -251,4 +251,36 @@ router.post("/download-opus", async (req, res) => {
   }
 });
 
+router.post("/download-mp3", async (req, res) => {
+  const { url, file } = req.body as { url?: string; file?: string };
+  if (!url || !file) { res.status(400).json({ error: "url and file are required" }); return; }
+  if (!isAllowedUrl(url)) { res.status(403).json({ error: "URL not in the allowed links list" }); return; }
+
+  const normalizedFile = path.normalize(file);
+  if (normalizedFile.startsWith("..") || path.isAbsolute(normalizedFile)) {
+    res.status(400).json({ error: "Invalid file path" }); return;
+  }
+
+  try {
+    const { tempDir } = await downloadAndExtract(url);
+    const extractDir = path.join(tempDir, "extracted");
+    const mp3Path = path.join(extractDir, normalizedFile);
+
+    if (!mp3Path.startsWith(extractDir) || !fs.existsSync(mp3Path)) {
+      res.status(404).json({ error: "File not found" }); return;
+    }
+
+    const outputName = path.basename(mp3Path);
+    res.set({
+      "Content-Type": "audio/mpeg",
+      "Content-Disposition": `attachment; filename="${outputName}"`,
+      "Content-Length": fs.statSync(mp3Path).size,
+    });
+    fs.createReadStream(mp3Path).pipe(res);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: message });
+  }
+});
+
 export default router;
