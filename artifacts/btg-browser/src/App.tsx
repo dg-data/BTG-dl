@@ -167,11 +167,11 @@ export default function App() {
   const isBusy = status === "downloading" || status === "extracting";
 
   const statusColor: Record<Status, string> = {
-    idle: "text-gray-400",
-    downloading: "text-blue-400",
-    extracting: "text-yellow-400",
-    ready: "text-green-400",
-    error: "text-red-400",
+    idle: "text-stone-400",
+    downloading: "text-blue-500",
+    extracting: "text-amber-500",
+    ready: "text-emerald-600",
+    error: "text-red-500",
   };
 
   const statusLabel: Record<Status, string> = {
@@ -183,11 +183,11 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen bg-[#0f1117] text-gray-100 font-mono overflow-hidden">
+    <div className="flex h-screen bg-stone-100 text-stone-800 font-mono overflow-hidden">
       {/* Left panel */}
-      <div className="flex flex-col w-72 min-w-[240px] border-r border-gray-700 bg-[#161b22]">
-        <div className="p-3 border-b border-gray-700">
-          <h1 className="text-sm font-bold text-orange-400 mb-2 uppercase tracking-widest">
+      <div className="flex flex-col w-72 min-w-[240px] border-r border-stone-200 bg-white shadow-sm">
+        <div className="p-3 border-b border-stone-200">
+          <h1 className="text-sm font-bold text-orange-500 mb-2 uppercase tracking-widest">
             BTG Archive Browser
           </h1>
           <input
@@ -195,11 +195,11 @@ export default function App() {
             placeholder="Search links…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-full bg-[#0f1117] border border-gray-600 rounded px-2 py-1.5 text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-orange-500"
+            className="w-full bg-stone-50 border border-stone-300 rounded px-2 py-1.5 text-xs text-stone-700 placeholder-stone-400 focus:outline-none focus:border-orange-400 focus:ring-1 focus:ring-orange-300"
           />
-          <div className="mt-1.5 text-xs text-gray-500">
+          <div className="mt-1.5 text-xs text-stone-400">
             {loadingLinks ? "Loading…" : linksError ? (
-              <span className="text-red-400">{linksError}</span>
+              <span className="text-red-500">{linksError}</span>
             ) : `${total.toLocaleString()} links`}
           </div>
         </div>
@@ -210,34 +210,34 @@ export default function App() {
               key={url}
               onClick={() => !isBusy && fetchInfo(url)}
               disabled={isBusy}
-              className={`w-full text-left px-3 py-2 text-xs border-b border-gray-700/50 truncate transition-colors ${
+              className={`w-full text-left px-3 py-2 text-xs border-b border-stone-100 truncate transition-colors ${
                 selectedUrl === url
-                  ? "bg-orange-500/20 text-orange-300"
-                  : "text-gray-300 hover:bg-white/5"
-              } ${isBusy ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}`}
+                  ? "bg-orange-50 text-orange-600 font-semibold border-l-2 border-l-orange-400"
+                  : "text-stone-600 hover:bg-stone-50"
+              } ${isBusy ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}
               title={url}
             >
               {getLinkLabel(url)}
             </button>
           ))}
           {!loadingLinks && links.length === 0 && (
-            <div className="p-4 text-xs text-gray-500">No results</div>
+            <div className="p-4 text-xs text-stone-400">No results</div>
           )}
         </div>
 
-        <div className="p-2 border-t border-gray-700 flex items-center justify-between text-xs text-gray-500">
+        <div className="p-2 border-t border-stone-200 flex items-center justify-between text-xs text-stone-500">
           <button
             disabled={page <= 1 || isBusy}
             onClick={() => setPage((p) => p - 1)}
-            className="px-2 py-1 rounded bg-gray-700 disabled:opacity-40 hover:bg-gray-600"
+            className="px-2 py-1 rounded bg-stone-100 hover:bg-stone-200 disabled:opacity-40 transition-colors"
           >
             ← Prev
           </button>
-          <span>{page} / {totalPages || 1}</span>
+          <span className="text-stone-400">{page} / {totalPages || 1}</span>
           <button
             disabled={page >= totalPages || isBusy}
             onClick={() => setPage((p) => p + 1)}
-            className="px-2 py-1 rounded bg-gray-700 disabled:opacity-40 hover:bg-gray-600"
+            className="px-2 py-1 rounded bg-stone-100 hover:bg-stone-200 disabled:opacity-40 transition-colors"
           >
             Next →
           </button>
@@ -246,43 +246,43 @@ export default function App() {
 
       {/* Right panel */}
       <div className="flex-1 flex flex-col overflow-hidden">
-        <div className="px-4 py-2 border-b border-gray-700 bg-[#161b22] flex items-center gap-2 text-xs">
+        <div className="px-4 py-2 border-b border-stone-200 bg-white flex items-center gap-2 text-xs shadow-sm">
           <span className={`inline-block w-2 h-2 rounded-full ${
-            status === "ready" ? "bg-green-400"
+            status === "ready" ? "bg-emerald-400"
             : status === "error" ? "bg-red-400"
-            : status === "idle" ? "bg-gray-500"
-            : "bg-yellow-400 animate-pulse"
+            : status === "idle" ? "bg-stone-300"
+            : "bg-amber-400 animate-pulse"
           }`} />
           <span className={statusColor[status]}>{statusLabel[status]}</span>
         </div>
 
         <div className="flex-1 overflow-y-auto p-6">
           {!selectedUrl && (
-            <div className="flex items-center justify-center h-full text-gray-600 text-sm">
+            <div className="flex items-center justify-center h-full text-stone-400 text-sm">
               Select a link from the left to load its info
             </div>
           )}
 
           {selectedUrl && (
-            <div className="max-w-2xl space-y-6">
+            <div className="max-w-2xl space-y-5">
               {/* URL */}
               <div>
-                <div className="text-xs text-gray-500 uppercase tracking-widest mb-1">Archive URL</div>
+                <div className="text-xs text-stone-400 uppercase tracking-widest mb-1">Archive URL</div>
                 <a href={selectedUrl} target="_blank" rel="noreferrer"
-                  className="text-xs text-blue-400 hover:text-blue-300 break-all">
+                  className="text-xs text-blue-500 hover:text-blue-600 break-all">
                   {selectedUrl}
                 </a>
               </div>
 
               {isBusy && (
-                <div className="flex items-center gap-3 text-sm text-gray-400">
-                  <div className="w-4 h-4 border-2 border-gray-500 border-t-orange-400 rounded-full animate-spin" />
+                <div className="flex items-center gap-3 text-sm text-stone-500">
+                  <div className="w-4 h-4 border-2 border-stone-300 border-t-orange-400 rounded-full animate-spin" />
                   {statusLabel[status]}
                 </div>
               )}
 
               {status === "error" && error && (
-                <div className="bg-red-900/30 border border-red-700 rounded p-3 text-xs text-red-300">
+                <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-600">
                   {error}
                 </div>
               )}
@@ -290,30 +290,30 @@ export default function App() {
               {info && (
                 <>
                   {/* Image + Title row */}
-                  <div className="flex gap-5 items-start">
+                  <div className="flex gap-5 items-start bg-white rounded-xl border border-stone-200 p-4 shadow-sm">
                     {info.imageBase64 && (
                       <img
                         src={`data:image/jpeg;base64,${info.imageBase64}`}
                         alt="Cover"
-                        className="w-40 h-40 object-cover rounded border border-gray-700 flex-shrink-0"
+                        className="w-36 h-36 object-cover rounded-lg border border-stone-200 flex-shrink-0 shadow"
                       />
                     )}
-                    <div className="flex-1 min-w-0">
-                      <div className="text-xs text-gray-500 uppercase tracking-widest mb-1">Title</div>
-                      <div className="text-lg font-bold text-white leading-snug">{info.firstLine}</div>
+                    <div className="flex-1 min-w-0 pt-1">
+                      <div className="text-xs text-stone-400 uppercase tracking-widest mb-1">Title</div>
+                      <div className="text-base font-bold text-stone-900 leading-snug">{info.firstLine}</div>
                     </div>
                   </div>
 
                   {/* Side A */}
                   {info.sideALines.length > 0 && (
-                    <div>
-                      <div className="text-xs text-gray-500 uppercase tracking-widest mb-2">
+                    <div className="bg-white rounded-xl border border-stone-200 p-4 shadow-sm">
+                      <div className="text-xs text-stone-400 uppercase tracking-widest mb-2">
                         Side A — Track Listing
                       </div>
-                      <div className="bg-[#161b22] border border-gray-700 rounded p-3 space-y-1">
+                      <div className="space-y-1">
                         {info.sideALines.map((line, i) => (
-                          <div key={i} className="text-xs text-gray-200">
-                            {line || <span className="text-gray-700">—</span>}
+                          <div key={i} className="text-xs text-stone-700">
+                            {line || <span className="text-stone-300">—</span>}
                           </div>
                         ))}
                       </div>
@@ -321,12 +321,12 @@ export default function App() {
                   )}
 
                   {/* Audio files */}
-                  <div>
-                    <div className="text-xs text-gray-500 uppercase tracking-widest mb-2">
+                  <div className="bg-white rounded-xl border border-stone-200 p-4 shadow-sm">
+                    <div className="text-xs text-stone-400 uppercase tracking-widest mb-3">
                       Audio Files
                     </div>
                     {info.audioFiles.length === 0 ? (
-                      <div className="text-xs text-gray-500 bg-[#161b22] border border-gray-700 rounded p-3">
+                      <div className="text-xs text-stone-400 bg-stone-50 border border-stone-200 rounded-lg p-3">
                         No audio files found in this archive.
                       </div>
                     ) : (
@@ -341,15 +341,15 @@ export default function App() {
                           const busyLabel = isMp3 ? "Downloading…" : "Converting…";
                           return (
                             <div key={af.name}
-                              className="flex items-center justify-between bg-[#161b22] border border-gray-700 rounded px-3 py-2 gap-3">
+                              className="flex items-center justify-between bg-stone-50 border border-stone-200 rounded-lg px-3 py-2 gap-3">
                               <div className="min-w-0">
-                                <div className="text-xs text-gray-200 truncate" title={af.name}>{label}</div>
-                                <div className="text-xs text-gray-500 mt-0.5">{typeLabel}</div>
+                                <div className="text-xs text-stone-800 truncate" title={af.name}>{label}</div>
+                                <div className="text-xs text-stone-400 mt-0.5">{typeLabel}</div>
                               </div>
                               <button
                                 onClick={() => isFlac ? downloadOpus(af.name) : downloadMp3(af.name)}
                                 disabled={isDownloading || !!downloadingFile}
-                                className="flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-orange-500 hover:bg-orange-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded transition-colors"
+                                className="flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-orange-500 hover:bg-orange-400 active:bg-orange-600 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold rounded-lg transition-colors shadow-sm"
                               >
                                 {isDownloading ? (
                                   <>
@@ -364,11 +364,11 @@ export default function App() {
                       </div>
                     )}
                     {downloadError && (
-                      <div className="mt-2 bg-red-900/30 border border-red-700 rounded p-2 text-xs text-red-300">
+                      <div className="mt-2 bg-red-50 border border-red-200 rounded-lg p-2 text-xs text-red-600">
                         {downloadError}
                       </div>
                     )}
-                    <div className="mt-1.5 text-xs text-gray-600">
+                    <div className="mt-2 text-xs text-stone-400">
                       FLAC → Opus 192 kbps .ogg · MP3 → direct download
                     </div>
                   </div>
