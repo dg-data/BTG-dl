@@ -5,7 +5,6 @@ import path from "path";
 import os from "os";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
-import AdmZip from "adm-zip";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LINKS_FILE = path.resolve(__dirname, "../../assets/links.txt");
@@ -49,26 +48,32 @@ async function downloadFile(url: string, destPath: string): Promise<void> {
 }
 
 async function extractRar(rarPath: string, destDir: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    fs.mkdirSync(destDir, { recursive: true });
-    const proc = spawn("unar", [
-      "-force-overwrite",
-      "-password", PASSWORD,
-      "-output-directory", destDir,
-      rarPath,
-    ]);
-    let stderr = "";
-    proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
-    proc.stdout.on("data", () => {});
-    proc.on("close", (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        reject(new Error(`unar exited with code ${code}: ${stderr}`));
-      }
+  const tryExtract = (withPassword: boolean) =>
+    new Promise<void>((resolve, reject) => {
+      fs.mkdirSync(destDir, { recursive: true });
+      const args = ["-force-overwrite", "-output-directory", destDir];
+      if (withPassword) args.push("-password", PASSWORD);
+      args.push(rarPath);
+      const proc = spawn("unar", args);
+      let stderr = "";
+      proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
+      proc.stdout.on("data", () => {});
+      proc.on("close", (code) => {
+        const extracted = fs.existsSync(destDir) && fs.readdirSync(destDir).length > 0;
+        if (code === 0 || extracted) {
+          resolve();
+        } else {
+          reject(new Error(`unar exited ${code}: ${stderr.slice(-300)}`));
+        }
+      });
+      proc.on("error", reject);
     });
-    proc.on("error", reject);
-  });
+
+  try {
+    await tryExtract(true);
+  } catch {
+    await tryExtract(false);
+  }
 }
 
 function findFile(dir: string, filename: string): string | null {
@@ -85,13 +90,13 @@ function findFile(dir: string, filename: string): string | null {
   return null;
 }
 
-function findAllFiles(dir: string, ext: string): string[] {
+function findAllByExt(dir: string, ext: string): string[] {
   const results: string[] = [];
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...findAllFiles(full, ext));
+      results.push(...findAllByExt(full, ext));
     } else if (entry.name.toLowerCase().endsWith(ext.toLowerCase())) {
       results.push(full);
     }
@@ -102,72 +107,31 @@ function findAllFiles(dir: string, ext: string): string[] {
 function parseInfoTxt(content: string): { firstLine: string; sideALines: string[] } {
   const lines = content.split(/\r?\n/);
   const firstLine = lines[0]?.trim() ?? "";
-
   const sideALines: string[] = [];
   let inSideA = false;
   for (const line of lines) {
     const trimmed = line.trim();
-    if (/^SIDE\s+A\b/i.test(trimmed)) {
-      inSideA = true;
-      continue;
-    }
+    if (/^SIDE\s+A\b/i.test(trimmed)) { inSideA = true; continue; }
     if (inSideA) {
-      if (/^VINYL\s+GRADE\b/i.test(trimmed)) {
-        break;
-      }
+      if (/^VINYL\s+GRADE\b/i.test(trimmed)) break;
       sideALines.push(trimmed);
     }
   }
-
   return { firstLine, sideALines };
 }
 
-async function downloadAndExtract(url: string): Promise<{ tempDir: string; rarPath: string }> {
+async function downloadAndExtract(url: string): Promise<{ tempDir: string }> {
   const tempDir = urlToTempDir(url);
   const rarPath = path.join(tempDir, "archive.rar");
   const extractDir = path.join(tempDir, "extracted");
-
   const extractedExists = fs.existsSync(extractDir) && fs.readdirSync(extractDir).length > 0;
   if (!extractedExists) {
     fs.mkdirSync(tempDir, { recursive: true });
     await downloadFile(url, rarPath);
     await extractRar(rarPath, extractDir);
   }
-
-  return { tempDir, rarPath };
+  return { tempDir };
 }
-
-router.post("/fetch-info", async (req, res) => {
-  const { url } = req.body as { url?: string };
-  if (!url) {
-    res.status(400).json({ error: "url is required" });
-    return;
-  }
-
-  if (!isAllowedUrl(url)) {
-    res.status(403).json({ error: "URL not in the allowed links list" });
-    return;
-  }
-
-  try {
-    const { tempDir } = await downloadAndExtract(url);
-    const extractDir = path.join(tempDir, "extracted");
-
-    const infoPath = findFile(extractDir, "info.txt");
-    if (!infoPath) {
-      res.status(404).json({ error: "info.txt not found in archive" });
-      return;
-    }
-
-    const content = fs.readFileSync(infoPath, "utf-8");
-    const { firstLine, sideALines } = parseInfoTxt(content);
-
-    res.json({ url, firstLine, sideALines });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
-  }
-});
 
 async function getFlacBitDepth(flacPath: string): Promise<number> {
   return new Promise((resolve) => {
@@ -192,8 +156,7 @@ async function convertFlacToOpus(inputPath: string, outputPath: string): Promise
   return new Promise((resolve, reject) => {
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     const proc = spawn("ffmpeg", [
-      "-y",
-      "-i", inputPath,
+      "-y", "-i", inputPath,
       "-c:a", "libopus",
       "-b:a", "192k",
       outputPath,
@@ -208,59 +171,75 @@ async function convertFlacToOpus(inputPath: string, outputPath: string): Promise
   });
 }
 
-router.post("/convert", async (req, res) => {
+router.post("/fetch-info", async (req, res) => {
   const { url } = req.body as { url?: string };
-  if (!url) {
-    res.status(400).json({ error: "url is required" });
-    return;
-  }
+  if (!url) { res.status(400).json({ error: "url is required" }); return; }
+  if (!isAllowedUrl(url)) { res.status(403).json({ error: "URL not in the allowed links list" }); return; }
 
-  if (!isAllowedUrl(url)) {
-    res.status(403).json({ error: "URL not in the allowed links list" });
-    return;
+  try {
+    const { tempDir } = await downloadAndExtract(url);
+    const extractDir = path.join(tempDir, "extracted");
+
+    const infoPath = findFile(extractDir, "info.txt");
+    if (!infoPath) { res.status(404).json({ error: "info.txt not found in archive" }); return; }
+
+    const content = fs.readFileSync(infoPath, "utf-8");
+    const { firstLine, sideALines } = parseInfoTxt(content);
+
+    let imageBase64: string | null = null;
+    const imgPath = findFile(extractDir, "folder.jpg") ?? findFile(extractDir, "Folder.jpg") ?? findFile(extractDir, "cover.jpg");
+    if (imgPath) {
+      imageBase64 = fs.readFileSync(imgPath).toString("base64");
+    }
+
+    const flacFiles = findAllByExt(extractDir, ".flac");
+    const audioFiles: { name: string; bitDepth: number }[] = [];
+    for (const f of flacFiles) {
+      const bitDepth = await getFlacBitDepth(f);
+      audioFiles.push({ name: path.relative(extractDir, f), bitDepth });
+    }
+
+    res.json({ url, firstLine, sideALines, imageBase64, audioFiles });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: message });
+  }
+});
+
+router.post("/download-opus", async (req, res) => {
+  const { url, file } = req.body as { url?: string; file?: string };
+  if (!url || !file) { res.status(400).json({ error: "url and file are required" }); return; }
+  if (!isAllowedUrl(url)) { res.status(403).json({ error: "URL not in the allowed links list" }); return; }
+
+  const normalizedFile = path.normalize(file);
+  if (normalizedFile.startsWith("..") || path.isAbsolute(normalizedFile)) {
+    res.status(400).json({ error: "Invalid file path" }); return;
   }
 
   try {
     const { tempDir } = await downloadAndExtract(url);
     const extractDir = path.join(tempDir, "extracted");
+    const flacPath = path.join(extractDir, normalizedFile);
+
+    if (!flacPath.startsWith(extractDir) || !fs.existsSync(flacPath)) {
+      res.status(404).json({ error: "File not found" }); return;
+    }
+
     const convertDir = path.join(tempDir, "converted");
-    fs.mkdirSync(convertDir, { recursive: true });
+    const relOgg = normalizedFile.replace(/\.flac$/i, ".ogg");
+    const outputPath = path.join(convertDir, relOgg);
 
-    const flacFiles = findAllFiles(extractDir, ".flac");
-    if (flacFiles.length === 0) {
-      res.status(404).json({ error: "No FLAC files found in archive" });
-      return;
+    if (!fs.existsSync(outputPath)) {
+      await convertFlacToOpus(flacPath, outputPath);
     }
 
-    const zip = new AdmZip();
-    let convertedCount = 0;
-
-    for (const flacPath of flacFiles) {
-      const bitDepth = await getFlacBitDepth(flacPath);
-      if (bitDepth === 16) {
-        const relPath = path.relative(extractDir, flacPath);
-        const relOgg = relPath.replace(/\.flac$/i, ".ogg");
-        const outputPath = path.join(convertDir, relOgg);
-        await convertFlacToOpus(flacPath, outputPath);
-        const zipDir = path.dirname(relOgg);
-        zip.addLocalFile(outputPath, zipDir === "." ? "" : zipDir);
-        convertedCount++;
-      }
-    }
-
-    if (convertedCount === 0) {
-      res.status(404).json({ error: "No 16-bit FLAC files found in archive" });
-      return;
-    }
-
-    const zipBuffer = zip.toBuffer();
-    const archiveName = path.basename(url, ".rar");
+    const outputName = path.basename(relOgg);
     res.set({
-      "Content-Type": "application/zip",
-      "Content-Disposition": `attachment; filename="${archiveName}-opus.zip"`,
-      "Content-Length": zipBuffer.length,
+      "Content-Type": "audio/ogg",
+      "Content-Disposition": `attachment; filename="${outputName}"`,
+      "Content-Length": fs.statSync(outputPath).size,
     });
-    res.send(zipBuffer);
+    fs.createReadStream(outputPath).pipe(res);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     res.status(500).json({ error: message });

@@ -2,13 +2,21 @@ import { useState, useEffect, useCallback } from "react";
 import "./index.css";
 
 const API_BASE = "/api";
+const LIMIT = 20;
 
-type Status = "idle" | "downloading" | "extracting" | "ready" | "error" | "converting";
+type Status = "idle" | "downloading" | "extracting" | "ready" | "error";
+
+interface AudioFile {
+  name: string;
+  bitDepth: number;
+}
 
 interface InfoResult {
   url: string;
   firstLine: string;
   sideALines: string[];
+  imageBase64: string | null;
+  audioFiles: AudioFile[];
 }
 
 interface LinksResponse {
@@ -41,10 +49,9 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [loadingLinks, setLoadingLinks] = useState(false);
   const [linksError, setLinksError] = useState<string | null>(null);
+  const [downloadingFile, setDownloadingFile] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  const LIMIT = 50;
-
-  // Debounce search
   useEffect(() => {
     const t = setTimeout(() => {
       setDebouncedSearch(search);
@@ -53,27 +60,15 @@ export default function App() {
     return () => clearTimeout(t);
   }, [search]);
 
-  // Fetch links
   useEffect(() => {
     setLoadingLinks(true);
     setLinksError(null);
-    const params = new URLSearchParams({
-      page: String(page),
-      limit: String(LIMIT),
-    });
+    const params = new URLSearchParams({ page: String(page), limit: String(LIMIT) });
     if (debouncedSearch) params.set("q", debouncedSearch);
     fetch(`${API_BASE}/links?${params}`)
-      .then((r) => {
-        if (!r.ok) throw new Error(`Server error: ${r.status}`);
-        return r.json();
-      })
-      .then((data: LinksResponse) => {
-        setLinks(data.items);
-        setTotal(data.total);
-      })
-      .catch((e: unknown) => {
-        setLinksError(e instanceof Error ? e.message : "Failed to load links");
-      })
+      .then((r) => { if (!r.ok) throw new Error(`Server error: ${r.status}`); return r.json(); })
+      .then((data: LinksResponse) => { setLinks(data.items); setTotal(data.total); })
+      .catch((e: unknown) => setLinksError(e instanceof Error ? e.message : "Failed to load links"))
       .finally(() => setLoadingLinks(false));
   }, [page, debouncedSearch]);
 
@@ -81,6 +76,7 @@ export default function App() {
     setSelectedUrl(url);
     setInfo(null);
     setError(null);
+    setDownloadError(null);
     setStatus("downloading");
     try {
       const res = await fetch(`${API_BASE}/fetch-info`, {
@@ -102,15 +98,15 @@ export default function App() {
     }
   }, []);
 
-  const convertAndSave = useCallback(async () => {
+  const downloadOpus = useCallback(async (file: string) => {
     if (!selectedUrl) return;
-    setStatus("converting");
-    setError(null);
+    setDownloadingFile(file);
+    setDownloadError(null);
     try {
-      const res = await fetch(`${API_BASE}/convert`, {
+      const res = await fetch(`${API_BASE}/download-opus`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: selectedUrl }),
+        body: JSON.stringify({ url: selectedUrl, file }),
       });
       if (!res.ok) {
         const data = await res.json();
@@ -121,20 +117,21 @@ export default function App() {
       const a = document.createElement("a");
       const disposition = res.headers.get("Content-Disposition") ?? "";
       const nameMatch = disposition.match(/filename="([^"]+)"/);
-      a.download = nameMatch?.[1] ?? "converted.zip";
+      a.download = nameMatch?.[1] ?? file.replace(/\.flac$/i, ".ogg");
       a.href = blobUrl;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(blobUrl);
-      setStatus("ready");
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e));
-      setStatus("error");
+      setDownloadError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDownloadingFile(null);
     }
   }, [selectedUrl]);
 
   const totalPages = Math.ceil(total / LIMIT);
+  const isBusy = status === "downloading" || status === "extracting";
 
   const statusColor: Record<Status, string> = {
     idle: "text-gray-400",
@@ -142,7 +139,6 @@ export default function App() {
     extracting: "text-yellow-400",
     ready: "text-green-400",
     error: "text-red-400",
-    converting: "text-purple-400",
   };
 
   const statusLabel: Record<Status, string> = {
@@ -151,15 +147,12 @@ export default function App() {
     extracting: "Extracting & parsing…",
     ready: "Ready",
     error: "Error",
-    converting: "Converting to Opus 192 kbps…",
   };
-
-  const isBusy = status === "downloading" || status === "extracting" || status === "converting";
 
   return (
     <div className="flex h-screen bg-[#0f1117] text-gray-100 font-mono overflow-hidden">
-      {/* Left panel: link list */}
-      <div className="flex flex-col w-80 min-w-[280px] border-r border-gray-700 bg-[#161b22]">
+      {/* Left panel */}
+      <div className="flex flex-col w-72 min-w-[240px] border-r border-gray-700 bg-[#161b22]">
         <div className="p-3 border-b border-gray-700">
           <h1 className="text-sm font-bold text-orange-400 mb-2 uppercase tracking-widest">
             BTG Archive Browser
@@ -199,7 +192,6 @@ export default function App() {
           )}
         </div>
 
-        {/* Pagination */}
         <div className="p-2 border-t border-gray-700 flex items-center justify-between text-xs text-gray-500">
           <button
             disabled={page <= 1 || isBusy}
@@ -208,9 +200,7 @@ export default function App() {
           >
             ← Prev
           </button>
-          <span>
-            {page} / {totalPages || 1}
-          </span>
+          <span>{page} / {totalPages || 1}</span>
           <button
             disabled={page >= totalPages || isBusy}
             onClick={() => setPage((p) => p + 1)}
@@ -221,23 +211,15 @@ export default function App() {
         </div>
       </div>
 
-      {/* Right panel: detail */}
+      {/* Right panel */}
       <div className="flex-1 flex flex-col overflow-hidden">
-        {/* Status bar */}
         <div className="px-4 py-2 border-b border-gray-700 bg-[#161b22] flex items-center gap-2 text-xs">
-          <span
-            className={`inline-block w-2 h-2 rounded-full ${
-              status === "ready"
-                ? "bg-green-400"
-                : status === "error"
-                ? "bg-red-400"
-                : status === "idle"
-                ? "bg-gray-500"
-                : status === "converting"
-                ? "bg-purple-400 animate-pulse"
-                : "bg-yellow-400 animate-pulse"
-            }`}
-          />
+          <span className={`inline-block w-2 h-2 rounded-full ${
+            status === "ready" ? "bg-green-400"
+            : status === "error" ? "bg-red-400"
+            : status === "idle" ? "bg-gray-500"
+            : "bg-yellow-400 animate-pulse"
+          }`} />
           <span className={statusColor[status]}>{statusLabel[status]}</span>
         </div>
 
@@ -252,15 +234,9 @@ export default function App() {
             <div className="max-w-2xl space-y-6">
               {/* URL */}
               <div>
-                <div className="text-xs text-gray-500 uppercase tracking-widest mb-1">
-                  Archive URL
-                </div>
-                <a
-                  href={selectedUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-xs text-blue-400 hover:text-blue-300 break-all"
-                >
+                <div className="text-xs text-gray-500 uppercase tracking-widest mb-1">Archive URL</div>
+                <a href={selectedUrl} target="_blank" rel="noreferrer"
+                  className="text-xs text-blue-400 hover:text-blue-300 break-all">
                   {selectedUrl}
                 </a>
               </div>
@@ -280,15 +256,22 @@ export default function App() {
 
               {info && (
                 <>
-                  {/* First line */}
-                  <div>
-                    <div className="text-xs text-gray-500 uppercase tracking-widest mb-1">
-                      Title
+                  {/* Image + Title row */}
+                  <div className="flex gap-5 items-start">
+                    {info.imageBase64 && (
+                      <img
+                        src={`data:image/jpeg;base64,${info.imageBase64}`}
+                        alt="Cover"
+                        className="w-40 h-40 object-cover rounded border border-gray-700 flex-shrink-0"
+                      />
+                    )}
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs text-gray-500 uppercase tracking-widest mb-1">Title</div>
+                      <div className="text-lg font-bold text-white leading-snug">{info.firstLine}</div>
                     </div>
-                    <div className="text-lg font-bold text-white">{info.firstLine}</div>
                   </div>
 
-                  {/* Side A block */}
+                  {/* Side A */}
                   {info.sideALines.length > 0 && (
                     <div>
                       <div className="text-xs text-gray-500 uppercase tracking-widest mb-2">
@@ -296,7 +279,7 @@ export default function App() {
                       </div>
                       <div className="bg-[#161b22] border border-gray-700 rounded p-3 space-y-1">
                         {info.sideALines.map((line, i) => (
-                          <div key={i} className={`text-xs ${line ? "text-gray-200" : ""}`}>
+                          <div key={i} className="text-xs text-gray-200">
                             {line || <span className="text-gray-700">—</span>}
                           </div>
                         ))}
@@ -304,26 +287,59 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* Convert button */}
-                  <div>
-                    <button
-                      onClick={convertAndSave}
-                      disabled={isBusy}
-                      className="px-4 py-2 bg-orange-500 hover:bg-orange-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
-                    >
-                      {status === "converting" ? (
-                        <span className="flex items-center gap-2">
-                          <div className="w-3 h-3 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                          Converting…
-                        </span>
-                      ) : (
-                        "Convert & Save (Opus 192 kbps)"
+                  {/* FLAC files — download as Opus */}
+                  {info.audioFiles.length > 0 && (
+                    <div>
+                      <div className="text-xs text-gray-500 uppercase tracking-widest mb-2">
+                        Audio Files
+                      </div>
+                      <div className="space-y-2">
+                        {info.audioFiles.map((af) => {
+                          const isDownloading = downloadingFile === af.name;
+                          const canConvert = af.bitDepth === 16;
+                          return (
+                            <div key={af.name}
+                              className="flex items-center justify-between bg-[#161b22] border border-gray-700 rounded px-3 py-2 gap-3">
+                              <div className="min-w-0">
+                                <div className="text-xs text-gray-200 truncate">{af.name}</div>
+                                <div className="text-xs text-gray-500 mt-0.5">
+                                  {af.bitDepth > 0 ? `${af.bitDepth}-bit FLAC` : "FLAC"}
+                                </div>
+                              </div>
+                              {canConvert ? (
+                                <button
+                                  onClick={() => downloadOpus(af.name)}
+                                  disabled={isDownloading || !!downloadingFile}
+                                  className="flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-orange-500 hover:bg-orange-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded transition-colors"
+                                >
+                                  {isDownloading ? (
+                                    <>
+                                      <div className="w-3 h-3 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                                      Converting…
+                                    </>
+                                  ) : (
+                                    "↓ Opus"
+                                  )}
+                                </button>
+                              ) : (
+                                <span className="text-xs text-gray-600 flex-shrink-0">
+                                  {af.bitDepth}-bit (skip)
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {downloadError && (
+                        <div className="mt-2 bg-red-900/30 border border-red-700 rounded p-2 text-xs text-red-300">
+                          {downloadError}
+                        </div>
                       )}
-                    </button>
-                    <div className="mt-1.5 text-xs text-gray-500">
-                      Converts 16-bit FLAC files to Opus .ogg and downloads as a zip
+                      <div className="mt-1.5 text-xs text-gray-600">
+                        16-bit FLACs are converted to Opus 192 kbps and downloaded as .ogg
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </>
               )}
             </div>
