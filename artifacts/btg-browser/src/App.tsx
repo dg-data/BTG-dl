@@ -8,6 +8,7 @@ type Status = "idle" | "downloading" | "extracting" | "ready" | "error";
 
 interface AudioFile {
   name: string;
+  ext: string;
   bitDepth: number;
 }
 
@@ -287,26 +288,33 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* FLAC files — download as Opus */}
-                  {info.audioFiles.length > 0 && (
-                    <div>
-                      <div className="text-xs text-gray-500 uppercase tracking-widest mb-2">
-                        Audio Files
+                  {/* Audio files */}
+                  <div>
+                    <div className="text-xs text-gray-500 uppercase tracking-widest mb-2">
+                      Audio Files
+                    </div>
+                    {info.audioFiles.length === 0 ? (
+                      <div className="text-xs text-gray-500 bg-[#161b22] border border-gray-700 rounded p-3">
+                        No audio files found in this archive.
                       </div>
+                    ) : (
                       <div className="space-y-2">
                         {info.audioFiles.map((af) => {
                           const isDownloading = downloadingFile === af.name;
-                          const canConvert = af.bitDepth === 16;
+                          const isFlac16 = af.ext === "flac" && af.bitDepth === 16;
+                          const isFlac24 = af.ext === "flac" && af.bitDepth > 16;
+                          const isMp3 = af.ext === "mp3";
+                          const label = af.name.split(/[\\/]/).pop() ?? af.name;
                           return (
                             <div key={af.name}
                               className="flex items-center justify-between bg-[#161b22] border border-gray-700 rounded px-3 py-2 gap-3">
                               <div className="min-w-0">
-                                <div className="text-xs text-gray-200 truncate">{af.name}</div>
+                                <div className="text-xs text-gray-200 truncate" title={af.name}>{label}</div>
                                 <div className="text-xs text-gray-500 mt-0.5">
-                                  {af.bitDepth > 0 ? `${af.bitDepth}-bit FLAC` : "FLAC"}
+                                  {isMp3 ? "MP3" : isFlac16 ? "16-bit FLAC" : isFlac24 ? `${af.bitDepth}-bit FLAC` : "FLAC"}
                                 </div>
                               </div>
-                              {canConvert ? (
+                              {isFlac16 ? (
                                 <button
                                   onClick={() => downloadOpus(af.name)}
                                   disabled={isDownloading || !!downloadingFile}
@@ -317,29 +325,27 @@ export default function App() {
                                       <div className="w-3 h-3 border-2 border-white/40 border-t-white rounded-full animate-spin" />
                                       Converting…
                                     </>
-                                  ) : (
-                                    "↓ Opus"
-                                  )}
+                                  ) : "↓ Opus"}
                                 </button>
                               ) : (
-                                <span className="text-xs text-gray-600 flex-shrink-0">
-                                  {af.bitDepth}-bit (skip)
+                                <span className="text-xs text-gray-600 flex-shrink-0 italic">
+                                  {isMp3 ? "MP3 — skip" : `${af.bitDepth}-bit — skip`}
                                 </span>
                               )}
                             </div>
                           );
                         })}
                       </div>
-                      {downloadError && (
-                        <div className="mt-2 bg-red-900/30 border border-red-700 rounded p-2 text-xs text-red-300">
-                          {downloadError}
-                        </div>
-                      )}
-                      <div className="mt-1.5 text-xs text-gray-600">
-                        16-bit FLACs are converted to Opus 192 kbps and downloaded as .ogg
+                    )}
+                    {downloadError && (
+                      <div className="mt-2 bg-red-900/30 border border-red-700 rounded p-2 text-xs text-red-300">
+                        {downloadError}
                       </div>
+                    )}
+                    <div className="mt-1.5 text-xs text-gray-600">
+                      Only 16-bit FLACs can be converted → Opus 192 kbps .ogg
                     </div>
-                  )}
+                  </div>
                 </>
               )}
             </div>

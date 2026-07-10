@@ -193,10 +193,15 @@ router.post("/fetch-info", async (req, res) => {
     }
 
     const flacFiles = findAllByExt(extractDir, ".flac");
-    const audioFiles: { name: string; bitDepth: number }[] = [];
+    const mp3Files = findAllByExt(extractDir, ".mp3");
+
+    const audioFiles: { name: string; ext: string; bitDepth: number }[] = [];
     for (const f of flacFiles) {
       const bitDepth = await getFlacBitDepth(f);
-      audioFiles.push({ name: path.relative(extractDir, f), bitDepth });
+      audioFiles.push({ name: path.relative(extractDir, f), ext: "flac", bitDepth });
+    }
+    for (const f of mp3Files) {
+      audioFiles.push({ name: path.relative(extractDir, f), ext: "mp3", bitDepth: 0 });
     }
 
     res.json({ url, firstLine, sideALines, imageBase64, audioFiles });
