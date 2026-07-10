@@ -8,6 +8,25 @@ const LINKS_FILE = path.resolve(__dirname, "../../assets/links.txt");
 
 const router: IRouter = Router();
 
+function getFilename(url: string): string {
+  const match = url.match(/\/([^/]+)$/);
+  return match ? match[1].toLowerCase() : "";
+}
+
+function filterRedundant24(links: string[]): string[] {
+  const filenames = new Set(links.map(getFilename));
+  return links.filter((url) => {
+    const filename = getFilename(url);
+    if (/24\.rar$/i.test(filename)) {
+      const prefix = filename.replace(/24\.rar$/i, "");
+      if (filenames.has(prefix + "16.rar") || filenames.has(prefix + "mp.rar")) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
 router.get("/links", (_req, res) => {
   try {
     const content = fs.readFileSync(LINKS_FILE, "utf-8");
@@ -15,6 +34,8 @@ router.get("/links", (_req, res) => {
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
+
+    links = filterRedundant24(links);
 
     const q = typeof _req.query.q === "string" ? _req.query.q.toLowerCase() : "";
     if (q) {
