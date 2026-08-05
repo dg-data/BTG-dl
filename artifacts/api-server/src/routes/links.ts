@@ -19,7 +19,7 @@ function filterRedundant24(links: string[]): string[] {
     const filename = getFilename(url);
     if (/24\.rar$/i.test(filename)) {
       const prefix = filename.replace(/24\.rar$/i, "");
-      if (filenames.has(prefix + "16.rar") || filenames.has(prefix + "mp.rar")) {
+      if (filenames.has(prefix + "16.rar") || filenames.has(prefix + "mp.rar") || filenames.has(prefix + "m.rar") || filenames.has(prefix + "f.rar")) {
         return false;
       }
     }
