@@ -33,7 +33,7 @@ router.get("/links", (_req, res) => {
     let links = content
       .split("\n")
       .map((l) => l.trim())
-      .filter((l) => l.length > 0);
+      .filter((l) => l.length > 0 && /\.rar$/i.test(l));
 
     links = filterRedundant24(links);
 
