@@ -354,7 +354,7 @@ export default function App() {
                         const isMp3 = af.ext === "mp3";
                         const label = af.name.split(/[\\/]/).pop() ?? af.name;
                         const typeLabel = isMp3 ? "MP3" : af.bitDepth > 0 ? `${af.bitDepth}-bit FLAC` : "FLAC";
-                        const btnLabel = isMp3 ? "↓ MP3" : "↓ Opus";
+                        const btnLabel = isMp3 ? "↓ MP3" : "↓ Ogg";
                         const busyLabel = isMp3 ? "Downloading…" : "Converting…";
                         return (
                           <div key={af.name}
@@ -386,7 +386,7 @@ export default function App() {
                     </div>
                   )}
                   <div className="mt-3 text-xs text-stone-400">
-                    FLAC → Opus 192 kbps .ogg · MP3 → direct download
+                    FLAC → Ogg Vorbis 192 kbps · MP3 → direct download
                   </div>
                 </div>
               </>

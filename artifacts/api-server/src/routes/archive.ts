@@ -11,6 +11,7 @@ const LINKS_FILE = path.resolve(__dirname, "../../assets/links.txt");
 
 const router: IRouter = Router();
 const PASSWORD = "burningtheground";
+const MAX_ARCHIVE_CACHE_ENTRIES = 8;
 
 let allowedUrlsCache: Set<string> | null = null;
 
@@ -33,6 +34,34 @@ function isAllowedUrl(url: string): boolean {
 function urlToTempDir(url: string): string {
   const hash = crypto.createHash("md5").update(url).digest("hex");
   return path.join(os.tmpdir(), `btg-${hash}`);
+}
+
+function cleanupArchiveCache(excludeDir?: string): void {
+  const cacheEntries = fs.readdirSync(os.tmpdir(), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("btg-"))
+    .map((entry) => {
+      const fullPath = path.join(os.tmpdir(), entry.name);
+      try {
+        return { fullPath, modifiedAt: fs.statSync(fullPath).mtimeMs };
+      } catch {
+        return null;
+      }
+    })
+    .filter((entry): entry is { fullPath: string; modifiedAt: number } => entry !== null)
+    .sort((a, b) => b.modifiedAt - a.modifiedAt);
+
+  const keep = new Set(
+    cacheEntries.slice(0, MAX_ARCHIVE_CACHE_ENTRIES).map((entry) => entry.fullPath),
+  );
+
+  for (const entry of cacheEntries) {
+    if (entry.fullPath === excludeDir || keep.has(entry.fullPath)) continue;
+    try {
+      fs.rmSync(entry.fullPath, { recursive: true, force: true });
+    } catch {
+      // Another request may be using or removing this cache entry.
+    }
+  }
 }
 
 async function downloadFile(url: string, destPath: string): Promise<void> {
@@ -124,6 +153,7 @@ async function downloadAndExtract(url: string): Promise<{ tempDir: string }> {
   const tempDir = urlToTempDir(url);
   const rarPath = path.join(tempDir, "archive.rar");
   const extractDir = path.join(tempDir, "extracted");
+  cleanupArchiveCache(tempDir);
   const extractedExists = fs.existsSync(extractDir) && fs.readdirSync(extractDir).length > 0;
   if (!extractedExists) {
     fs.mkdirSync(tempDir, { recursive: true });
@@ -152,13 +182,16 @@ async function getFlacBitDepth(flacPath: string): Promise<number> {
   });
 }
 
-async function convertFlacToOpus(inputPath: string, outputPath: string): Promise<void> {
+async function convertFlacToVorbis(inputPath: string, outputPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     const proc = spawn("ffmpeg", [
       "-y", "-i", inputPath,
-      "-c:a", "libopus",
+      "-map_metadata", "0",
+      "-vn",
+      "-c:a", "libvorbis",
       "-b:a", "192k",
+      "-ar", "44100",
       outputPath,
     ]);
     let stderr = "";
@@ -230,12 +263,15 @@ router.post("/download-opus", async (req, res) => {
       res.status(404).json({ error: "File not found" }); return;
     }
 
-    const convertDir = path.join(tempDir, "converted");
+    // Keep this separate from the old Opus-in-Ogg cache. The file extension is
+    // the same, but the codec is intentionally Vorbis for wider set-top-box
+    // compatibility.
+    const convertDir = path.join(tempDir, "converted-vorbis");
     const relOgg = normalizedFile.replace(/\.flac$/i, ".ogg");
     const outputPath = path.join(convertDir, relOgg);
 
     if (!fs.existsSync(outputPath)) {
-      await convertFlacToOpus(flacPath, outputPath);
+      await convertFlacToVorbis(flacPath, outputPath);
     }
 
     const outputName = path.basename(relOgg);
