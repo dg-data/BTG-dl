@@ -65,10 +65,38 @@ function cleanupArchiveCache(excludeDir?: string): void {
 }
 
 async function downloadFile(url: string, destPath: string): Promise<void> {
-  const response = await fetch(url, {
-    headers: { "User-Agent": "Mozilla/5.0 (compatible; BTG-Browser/1.0)" },
-    redirect: "follow",
-  });
+  const secureUrl = url.replace(/^http:/i, "https:");
+  const candidates = secureUrl === url ? [url] : [secureUrl, url];
+  let response: Response | undefined;
+  const connectionErrors: string[] = [];
+
+  for (const candidate of candidates) {
+    try {
+      response = await fetch(candidate, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; BTG-Browser/1.0)",
+          Accept: "*/*",
+        },
+        redirect: "follow",
+      });
+      break;
+    } catch (err: unknown) {
+      const cause = err instanceof Error && "cause" in err ? err.cause : undefined;
+      const causeMessage = cause instanceof Error
+        ? `${cause.message}${"code" in cause ? ` (${String(cause.code)})` : ""}`
+        : err instanceof Error
+          ? err.message
+          : String(err);
+      const protocol = candidate.startsWith("https:") ? "HTTPS" : "HTTP";
+      connectionErrors.push(`${protocol}: ${causeMessage}`);
+    }
+  }
+
+  if (!response) {
+    throw new Error(
+      `Could not connect to web.archive.org. ${connectionErrors.join("; ")}`,
+    );
+  }
   if (!response.ok) {
     throw new Error(`Download failed: ${response.status} ${response.statusText}`);
   }
