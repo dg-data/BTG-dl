@@ -11,8 +11,11 @@ const LINKS_FILE = resolveApiAssetPath("assets", "links.txt");
 const router: IRouter = Router();
 const PASSWORD = "burningtheground";
 const MAX_ARCHIVE_CACHE_ENTRIES = 8;
+const WAYBACK_REQUEST_INTERVAL_MS = 5_000;
 
 let allowedUrlsCache: Set<string> | null = null;
+let waybackQueue: Promise<void> = Promise.resolve();
+let nextWaybackRequestAt = 0;
 
 function getAllowedUrls(): Set<string> {
   if (allowedUrlsCache) return allowedUrlsCache;
@@ -64,21 +67,32 @@ function cleanupArchiveCache(excludeDir?: string): void {
 }
 
 async function downloadFile(url: string, destPath: string): Promise<void> {
-  const secureUrl = url.replace(/^http:/i, "https:");
-  const candidates = secureUrl === url ? [url] : [secureUrl, url];
-  let response: Response | undefined;
-  const connectionErrors: string[] = [];
+  // Wayback reports connection refusals when its per-IP limits are exceeded.
+  // Serialize archive downloads and keep comfortably below 15 requests/minute.
+  const previousRequest = waybackQueue;
+  let releaseQueue!: () => void;
+  waybackQueue = new Promise<void>((resolve) => {
+    releaseQueue = resolve;
+  });
 
-  for (const candidate of candidates) {
+  await previousRequest;
+  try {
+    const waitMs = Math.max(0, nextWaybackRequestAt - Date.now());
+    if (waitMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+    }
+    nextWaybackRequestAt = Date.now() + WAYBACK_REQUEST_INTERVAL_MS;
+
+    const secureUrl = url.replace(/^http:/i, "https:");
+    let response: Response;
     try {
-      response = await fetch(candidate, {
+      response = await fetch(secureUrl, {
         headers: {
           "User-Agent": "Mozilla/5.0 (compatible; BTG-Browser/1.0)",
           Accept: "*/*",
         },
         redirect: "follow",
       });
-      break;
     } catch (err: unknown) {
       const cause = err instanceof Error && "cause" in err ? err.cause : undefined;
       const causeMessage = cause instanceof Error
@@ -86,21 +100,23 @@ async function downloadFile(url: string, destPath: string): Promise<void> {
         : err instanceof Error
           ? err.message
           : String(err);
-      const protocol = candidate.startsWith("https:") ? "HTTPS" : "HTTP";
-      connectionErrors.push(`${protocol}: ${causeMessage}`);
+      throw new Error(`Could not connect to web.archive.org over HTTPS. ${causeMessage}`);
     }
-  }
 
-  if (!response) {
-    throw new Error(
-      `Could not connect to web.archive.org. ${connectionErrors.join("; ")}`,
-    );
+    if (!response.ok) {
+      const retryAfter = response.headers.get("Retry-After");
+      const retryMessage = response.status === 429 && retryAfter
+        ? ` Retry after ${retryAfter} seconds.`
+        : "";
+      throw new Error(
+        `Wayback download failed: ${response.status} ${response.statusText}.${retryMessage}`,
+      );
+    }
+    const buffer = await response.arrayBuffer();
+    fs.writeFileSync(destPath, Buffer.from(buffer));
+  } finally {
+    releaseQueue();
   }
-  if (!response.ok) {
-    throw new Error(`Download failed: ${response.status} ${response.statusText}`);
-  }
-  const buffer = await response.arrayBuffer();
-  fs.writeFileSync(destPath, Buffer.from(buffer));
 }
 
 async function extractRar(rarPath: string, destDir: string): Promise<void> {
