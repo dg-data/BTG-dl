@@ -1,10 +1,8 @@
 import { Router, type IRouter } from "express";
 import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
+import { resolveApiAssetPath } from "../lib/paths";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LINKS_FILE = path.resolve(__dirname, "../../assets/links.txt");
+const LINKS_FILE = resolveApiAssetPath("assets", "links.txt");
 
 const router: IRouter = Router();
 

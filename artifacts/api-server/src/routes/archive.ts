@@ -4,10 +4,9 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
-import { fileURLToPath } from "url";
+import { resolveApiAssetPath } from "../lib/paths";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LINKS_FILE = path.resolve(__dirname, "../../assets/links.txt");
+const LINKS_FILE = resolveApiAssetPath("assets", "links.txt");
 
 const router: IRouter = Router();
 const PASSWORD = "burningtheground";
