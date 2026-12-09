@@ -88,16 +88,37 @@ type GitHubArtifact = {
   size_in_bytes: number;
 };
 
+function findGitDirectory(): string | undefined {
+  // The API process commonly starts in artifacts/api-server, not the repo root.
+  // Walk upward so repository detection works from any workspace subdirectory.
+  let directory = process.cwd();
+  while (true) {
+    const marker = path.join(directory, ".git");
+    if (fs.existsSync(marker)) {
+      const stat = fs.statSync(marker);
+      if (stat.isDirectory()) return marker;
+      if (stat.isFile()) {
+        const pointer = fs.readFileSync(marker, "utf-8").match(/^gitdir:\s*(.+)$/im)?.[1];
+        if (pointer) return path.resolve(directory, pointer.trim());
+      }
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) return undefined;
+    directory = parent;
+  }
+}
+
 function getGitHubRepository(): string {
   const configured = process.env.BTG_GITHUB_REPOSITORY?.trim();
   if (configured) return configured;
 
-  // Codespaces does not expose a consistently named repository environment
-  // variable, so read the origin from the local checkout instead.
-  const gitConfigPath = path.resolve(process.cwd(), ".git", "config");
-  if (!fs.existsSync(gitConfigPath)) {
+  // Codespaces may start the API from a nested package directory, so locate
+  // the checkout's .git metadata by walking up from process.cwd().
+  const gitDir = findGitDirectory();
+  const gitConfigPath = gitDir ? path.join(gitDir, "config") : undefined;
+  if (!gitConfigPath || !fs.existsSync(gitConfigPath)) {
     throw new Error(
-      "GitHub Actions fallback needs BTG_GITHUB_REPOSITORY (owner/repo); the repository could not be detected from .git/config.",
+      "GitHub Actions fallback could not find the repository's Git metadata. Set BTG_GITHUB_REPOSITORY to owner/repo in Codespaces secrets and restart the Codespace.",
     );
   }
   const gitConfig = fs.readFileSync(gitConfigPath, "utf-8");
@@ -105,7 +126,7 @@ function getGitHubRepository(): string {
   const remoteUrl = originSection?.match(/^\s*url\s*=\s*(.+)$/im)?.[1]?.trim();
   if (!remoteUrl) {
     throw new Error(
-      "GitHub Actions fallback could not detect the GitHub repository. Set BTG_GITHUB_REPOSITORY to owner/repo.",
+      "GitHub Actions fallback could not detect the GitHub origin URL. Set BTG_GITHUB_REPOSITORY to owner/repo in Codespaces secrets.",
     );
   }
 
@@ -120,8 +141,9 @@ function getGitHubRepository(): string {
 
 function getGitHubRef(): string {
   if (process.env.BTG_GITHUB_REF?.trim()) return process.env.BTG_GITHUB_REF.trim();
-  const headPath = path.resolve(process.cwd(), ".git", "HEAD");
-  if (fs.existsSync(headPath)) {
+  const gitDir = findGitDirectory();
+  const headPath = gitDir ? path.join(gitDir, "HEAD") : undefined;
+  if (headPath && fs.existsSync(headPath)) {
     const head = fs.readFileSync(headPath, "utf-8").trim();
     const branch = head.match(/^ref:\s+refs\/heads\/(.+)$/)?.[1];
     if (branch) return branch;
