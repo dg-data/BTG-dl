@@ -1,0 +1,77 @@
+name: BTG Wayback download relay
+run-name: BTG Wayback relay ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: Wayback archive URL selected in BTG
+        required: true
+        type: string
+      request_id:
+        description: Unique BTG request identifier
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate URL and download archive
+        shell: bash
+        env:
+          ARCHIVE_URL: ${{ inputs.archive_url }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          set -euo pipefail
+          printf 'The GitHub runner could not download the archive. See this workflow run for details.\n' > relay-error.txt
+
+          node <<'NODE'
+          const url = new URL(process.env.ARCHIVE_URL);
+          if (url.hostname !== 'web.archive.org' || !/^https?:$/.test(url.protocol)) {
+            throw new Error('Only http(s)://web.archive.org archive URLs are allowed.');
+          }
+          if (!/\.rar(?:$|[?#])/i.test(url.href)) {
+            throw new Error('The requested Wayback URL does not point to a .rar archive.');
+          }
+          if (!/^[0-9a-f-]{36}$/i.test(process.env.REQUEST_ID)) {
+            throw new Error('Invalid relay request ID.');
+          }
+          NODE
+
+          if ! curl --location --fail --show-error --silent \
+            --retry 1 --retry-delay 8 --retry-connrefused \
+            --connect-timeout 30 --max-time 900 \
+            --output archive.rar "$ARCHIVE_URL" 2>curl-error.txt; then
+            {
+              echo 'Wayback download failed on the GitHub-hosted runner.'
+              cat curl-error.txt
+            } > relay-error.txt
+            cat relay-error.txt
+            exit 1
+          fi
+
+          size_bytes="$(stat -c '%s' archive.rar)"
+          if [ "$size_bytes" -le 0 ] || [ "$size_bytes" -gt 524288000 ]; then
+            echo "Downloaded archive has an invalid size: ${size_bytes} bytes (maximum 500 MB)." > relay-error.txt
+            cat relay-error.txt
+            exit 1
+          fi
+          rm -f relay-error.txt curl-error.txt
+          echo "Downloaded ${size_bytes} bytes from Wayback."
+
+      - name: Return archive to BTG
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btg-wayback-${{ inputs.request_id }}
+          path: |
+            archive.rar
+            relay-error.txt
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

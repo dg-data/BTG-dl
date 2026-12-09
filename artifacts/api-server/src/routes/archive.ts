@@ -4,6 +4,10 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
+import AdmZip from "adm-zip";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { resolveApiAssetPath } from "../lib/paths";
 
 const LINKS_FILE = resolveApiAssetPath("assets", "links.txt");
@@ -12,6 +16,9 @@ const router: IRouter = Router();
 const PASSWORD = "burningtheground";
 const MAX_ARCHIVE_CACHE_ENTRIES = 8;
 const WAYBACK_REQUEST_INTERVAL_MS = 5_000;
+const GITHUB_API = "https://api.github.com";
+const MAX_RELAY_ARTIFACT_BYTES = 500 * 1024 * 1024;
+const RELAY_TIMEOUT_MS = 20 * 60 * 1000;
 
 let allowedUrlsCache: Set<string> | null = null;
 let waybackQueue: Promise<void> = Promise.resolve();
@@ -66,9 +73,261 @@ function cleanupArchiveCache(excludeDir?: string): void {
   }
 }
 
+type GitHubWorkflowRun = {
+  id: number;
+  status: string;
+  conclusion: string | null;
+  display_title: string;
+  html_url: string;
+};
+
+type GitHubArtifact = {
+  id: number;
+  name: string;
+  expired: boolean;
+  size_in_bytes: number;
+};
+
+function findGitDirectory(): string | undefined {
+  // The API process commonly starts in artifacts/api-server, not the repo root.
+  // Walk upward so repository detection works from any workspace subdirectory.
+  let directory = process.cwd();
+  while (true) {
+    const marker = path.join(directory, ".git");
+    if (fs.existsSync(marker)) {
+      const stat = fs.statSync(marker);
+      if (stat.isDirectory()) return marker;
+      if (stat.isFile()) {
+        const pointer = fs.readFileSync(marker, "utf-8").match(/^gitdir:\s*(.+)$/im)?.[1];
+        if (pointer) return path.resolve(directory, pointer.trim());
+      }
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) return undefined;
+    directory = parent;
+  }
+}
+
+function getGitHubRepository(): string {
+  const configured = process.env.BTG_GITHUB_REPOSITORY?.trim();
+  if (configured) return configured;
+
+  // Codespaces may start the API from a nested package directory, so locate
+  // the checkout's .git metadata by walking up from process.cwd().
+  const gitDir = findGitDirectory();
+  const gitConfigPath = gitDir ? path.join(gitDir, "config") : undefined;
+  if (!gitConfigPath || !fs.existsSync(gitConfigPath)) {
+    throw new Error(
+      "GitHub Actions fallback could not find the repository's Git metadata. Set BTG_GITHUB_REPOSITORY to owner/repo in Codespaces secrets and restart the Codespace.",
+    );
+  }
+  const gitConfig = fs.readFileSync(gitConfigPath, "utf-8");
+  const originSection = gitConfig.match(/\[remote "origin"\]([\s\S]*?)(?=\n\[|$)/i)?.[1];
+  const remoteUrl = originSection?.match(/^\s*url\s*=\s*(.+)$/im)?.[1]?.trim();
+  if (!remoteUrl) {
+    throw new Error(
+      "GitHub Actions fallback could not detect the GitHub origin URL. Set BTG_GITHUB_REPOSITORY to owner/repo in Codespaces secrets.",
+    );
+  }
+
+  const match = remoteUrl.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/i);
+  if (!match?.[1]) {
+    throw new Error(
+      "GitHub Actions fallback could not parse the GitHub origin URL. Set BTG_GITHUB_REPOSITORY to owner/repo.",
+    );
+  }
+  return match[1];
+}
+
+function getGitHubRef(): string {
+  if (process.env.BTG_GITHUB_REF?.trim()) return process.env.BTG_GITHUB_REF.trim();
+  const gitDir = findGitDirectory();
+  const headPath = gitDir ? path.join(gitDir, "HEAD") : undefined;
+  if (headPath && fs.existsSync(headPath)) {
+    const head = fs.readFileSync(headPath, "utf-8").trim();
+    const branch = head.match(/^ref:\s+refs\/heads\/(.+)$/)?.[1];
+    if (branch) return branch;
+  }
+  return "main";
+}
+
+function githubHeaders(token: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "BTG-Codespaces",
+  };
+}
+
+async function githubApi<T>(
+  token: string,
+  endpoint: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(githubHeaders(token));
+  new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+  const response = await fetch(`${GITHUB_API}${endpoint}`, {
+    ...init,
+    headers,
+  });
+  if (!response.ok) {
+    const detail = (await response.text()).slice(0, 700);
+    throw new Error(`GitHub API returned ${response.status}: ${detail || response.statusText}`);
+  }
+  if (response.status === 204) return undefined as T;
+  return await response.json() as T;
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+async function downloadGitHubArtifact(
+  token: string,
+  repository: string,
+  artifact: GitHubArtifact,
+  zipPath: string,
+): Promise<void> {
+  if (artifact.size_in_bytes > MAX_RELAY_ARTIFACT_BYTES) {
+    throw new Error(
+      `GitHub relay artifact is too large (${Math.round(artifact.size_in_bytes / 1024 / 1024)} MB). The limit is 500 MB.`,
+    );
+  }
+
+  const response = await fetch(
+    `${GITHUB_API}/repos/${repository}/actions/artifacts/${artifact.id}/zip`,
+    { headers: githubHeaders(token), redirect: "follow" },
+  );
+  if (!response.ok || !response.body) {
+    throw new Error(`Could not download the GitHub Actions artifact: ${response.status} ${response.statusText}`);
+  }
+
+  let receivedBytes = 0;
+  const source = Readable.fromWeb(response.body as NodeReadableStream<Uint8Array>);
+  const limiter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      receivedBytes += chunk.length;
+      if (receivedBytes > MAX_RELAY_ARTIFACT_BYTES) {
+        callback(new Error("GitHub relay artifact exceeded the 500 MB download limit."));
+      } else {
+        callback(null, chunk);
+      }
+    },
+  });
+  await pipeline(source, limiter, fs.createWriteStream(zipPath));
+}
+
+async function downloadViaGitHubActions(url: string, destPath: string): Promise<void> {
+  const token = process.env.BTG_GITHUB_TOKEN?.trim();
+  if (!token) {
+    throw new Error(
+      "Wayback returned 429. Automatic GitHub fallback is not configured yet: create a fine-grained GitHub token with Actions read/write permission and add it to Codespaces secrets as BTG_GITHUB_TOKEN, then restart the Codespace.",
+    );
+  }
+
+  const repository = getGitHubRepository();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+    throw new Error("BTG_GITHUB_REPOSITORY must use the owner/repo format.");
+  }
+  const ref = getGitHubRef();
+  const requestId = crypto.randomUUID();
+  const workflowName = `BTG Wayback relay ${requestId}`;
+  const artifactName = `btg-wayback-${requestId}`;
+  const encodedRepo = repository.split("/").map(encodeURIComponent).join("/");
+
+  console.log(`Wayback returned 429; starting GitHub Actions relay for ${repository}.`);
+  await githubApi<void>(
+    token,
+    `/repos/${encodedRepo}/actions/workflows/wayback-relay.yml/dispatches`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ref, inputs: { archive_url: url, request_id: requestId } }),
+    },
+  );
+
+  const deadline = Date.now() + RELAY_TIMEOUT_MS;
+  let run: GitHubWorkflowRun | undefined;
+  while (Date.now() < deadline) {
+    if (!run) {
+      const query = new URLSearchParams({ event: "workflow_dispatch", branch: ref, per_page: "50" });
+      const result = await githubApi<{ workflow_runs: GitHubWorkflowRun[] }>(
+        token,
+        `/repos/${encodedRepo}/actions/workflows/wayback-relay.yml/runs?${query.toString()}`,
+      );
+      run = result.workflow_runs.find((candidate) => candidate.display_title === workflowName);
+    } else {
+      run = await githubApi<GitHubWorkflowRun>(
+        token,
+        `/repos/${encodedRepo}/actions/runs/${run.id}`,
+      );
+    }
+
+    if (run?.status === "completed") break;
+    await sleep(5_000);
+  }
+
+  if (!run) {
+    throw new Error("GitHub Actions did not start the Wayback download within 20 minutes.");
+  }
+  if (run.status !== "completed") {
+    throw new Error(`GitHub Actions Wayback download timed out. Check this run: ${run.html_url}`);
+  }
+
+  const artifactList = await githubApi<{ artifacts: GitHubArtifact[] }>(
+    token,
+    `/repos/${encodedRepo}/actions/runs/${run.id}/artifacts`,
+  );
+  const artifact = artifactList.artifacts.find((item) => item.name === artifactName && !item.expired);
+  if (!artifact) {
+    throw new Error(
+      `GitHub Actions finished (${run.conclusion ?? "unknown"}) but did not produce its download artifact. Check: ${run.html_url}`,
+    );
+  }
+
+  const zipPath = path.join(path.dirname(destPath), `${requestId}.artifact.zip`);
+  try {
+    await downloadGitHubArtifact(token, repository, artifact, zipPath);
+    const zip = new AdmZip(zipPath);
+
+    if (run.conclusion !== "success") {
+      const errorEntry = zip.getEntry("relay-error.txt");
+      const detail = errorEntry?.getData().toString("utf-8").trim();
+      throw new Error(
+        `GitHub Actions could not download this archive${detail ? `: ${detail}` : ` (${run.conclusion ?? "failed"})`}. Check: ${run.html_url}`,
+      );
+    }
+
+    const archiveEntry = zip.getEntry("archive.rar");
+    if (!archiveEntry || archiveEntry.header.size <= 0) {
+      throw new Error(`GitHub Actions succeeded but its artifact did not contain archive.rar. Check: ${run.html_url}`);
+    }
+    if (archiveEntry.header.size > MAX_RELAY_ARTIFACT_BYTES) {
+      throw new Error("The downloaded RAR is larger than the 500 MB BTG relay limit.");
+    }
+    zip.extractEntryTo(archiveEntry, path.dirname(destPath), false, true);
+    if (!fs.existsSync(destPath) || fs.statSync(destPath).size === 0) {
+      throw new Error("The GitHub Actions artifact was downloaded, but archive.rar could not be extracted.");
+    }
+    console.log(`GitHub Actions relay downloaded ${Math.round(fs.statSync(destPath).size / 1024 / 1024)} MB.`);
+  } finally {
+    fs.rmSync(zipPath, { force: true });
+    // Artifacts are temporary; delete them immediately instead of consuming
+    // the repository's artifact-storage allowance until their expiry.
+    await githubApi<void>(
+      token,
+      `/repos/${encodedRepo}/actions/artifacts/${artifact.id}`,
+      { method: "DELETE" },
+    ).catch((error: unknown) => {
+      console.warn("Could not delete temporary GitHub relay artifact:", error);
+    });
+  }
+}
+
 async function downloadFile(url: string, destPath: string): Promise<void> {
-  // Wayback reports connection refusals when its per-IP limits are exceeded.
-  // Serialize archive downloads and keep comfortably below 15 requests/minute.
+  // Serialize direct Wayback requests. A 429 triggers a one-time network
+  // fallback through a GitHub-hosted runner; extraction stays in Codespaces.
   const previousRequest = waybackQueue;
   let releaseQueue!: () => void;
   waybackQueue = new Promise<void>((resolve) => {
@@ -78,9 +337,7 @@ async function downloadFile(url: string, destPath: string): Promise<void> {
   await previousRequest;
   try {
     const waitMs = Math.max(0, nextWaybackRequestAt - Date.now());
-    if (waitMs > 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
-    }
+    if (waitMs > 0) await sleep(waitMs);
     nextWaybackRequestAt = Date.now() + WAYBACK_REQUEST_INTERVAL_MS;
 
     const secureUrl = url.replace(/^http:/i, "https:");
@@ -103,17 +360,21 @@ async function downloadFile(url: string, destPath: string): Promise<void> {
       throw new Error(`Could not connect to web.archive.org over HTTPS. ${causeMessage}`);
     }
 
+    if (response.status === 429) {
+      await downloadViaGitHubActions(url, destPath);
+      return;
+    }
     if (!response.ok) {
       const retryAfter = response.headers.get("Retry-After");
-      const retryMessage = response.status === 429 && retryAfter
-        ? ` Retry after ${retryAfter} seconds.`
-        : "";
-      throw new Error(
-        `Wayback download failed: ${response.status} ${response.statusText}.${retryMessage}`,
-      );
+      const retryMessage = retryAfter ? ` Retry after ${retryAfter} seconds.` : "";
+      throw new Error(`Wayback download failed: ${response.status} ${response.statusText}.${retryMessage}`);
     }
-    const buffer = await response.arrayBuffer();
-    fs.writeFileSync(destPath, Buffer.from(buffer));
+
+    if (!response.body) throw new Error("Wayback returned an empty response body.");
+    await pipeline(
+      Readable.fromWeb(response.body as NodeReadableStream<Uint8Array>),
+      fs.createWriteStream(destPath),
+    );
   } finally {
     releaseQueue();
   }
