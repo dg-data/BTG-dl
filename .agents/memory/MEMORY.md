@@ -1,0 +1,2 @@
+- [Archive.org fetch reachability](archiveorg-fetch-reachability.md) — Check server egress to `web.archive.org` before changing archive URL parsing.
+- [CommonJS asset paths](commonjs-asset-paths.md) — Resolve runtime assets independently of `import.meta.url` in esbuild CommonJS bundles.
