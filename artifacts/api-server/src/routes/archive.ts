@@ -13,7 +13,11 @@ import { resolveApiAssetPath } from "../lib/paths";
 const LINKS_FILE = resolveApiAssetPath("assets", "links.txt");
 
 const router: IRouter = Router();
-const PASSWORD = "burningtheground";
+const PASSWORD = process.env.BTG_SECRET;
+
+if (!PASSWORD) {
+  throw new Error("BTG_SECRET is not configured.");
+}
 const MAX_ARCHIVE_CACHE_ENTRIES = 8;
 const WAYBACK_REQUEST_INTERVAL_MS = 5_000;
 const GITHUB_API = "https://api.github.com";
@@ -160,6 +164,7 @@ function githubHeaders(token: string): Record<string, string> {
   };
 }
 
+
 async function githubApi<T>(
   token: string,
   endpoint: string,
@@ -167,17 +172,38 @@ async function githubApi<T>(
 ): Promise<T> {
   const headers = new Headers(githubHeaders(token));
   new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+
   const response = await fetch(`${GITHUB_API}${endpoint}`, {
     ...init,
     headers,
   });
+
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 700);
-    throw new Error(`GitHub API returned ${response.status}: ${detail || response.statusText}`);
+    throw new Error(
+      `GitHub API returned ${response.status} for ${endpoint}: ${detail || response.statusText}`
+    );
   }
+
   if (response.status === 204) return undefined as T;
-  return await response.json() as T;
+
+  const body = await response.text();
+
+  if (!body.trim()) {
+    throw new Error(
+      `GitHub API returned an empty response. Status: ${response.status}, endpoint: ${endpoint}`
+    );
+  }
+
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new Error(
+      `GitHub API returned invalid JSON. Status: ${response.status}, endpoint: ${endpoint}, response: ${body.slice(0, 500)}`
+    );
+  }
 }
+
 
 async function sleep(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -311,6 +337,30 @@ async function downloadViaGitHubActions(url: string, destPath: string): Promise<
       throw new Error("The GitHub Actions artifact was downloaded, but archive.rar could not be extracted.");
     }
     console.log(`GitHub Actions relay downloaded ${Math.round(fs.statSync(destPath).size / 1024 / 1024)} MB.`);
+    const checksumEntry = zip.getEntry("archive.rar.sha256");
+
+    if (!checksumEntry) {
+      throw new Error("GitHub relay artifact is missing its SHA-256 checksum.");
+    }
+
+    const expectedHash = checksumEntry
+      .getData()
+      .toString("utf8")
+      .trim()
+      .split(/\s+/)[0];
+
+    const actualHash = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(destPath))
+      .digest("hex");
+
+    if (actualHash !== expectedHash) {
+      throw new Error(
+        `GitHub relay archive checksum mismatch. Expected ${expectedHash}, received ${actualHash}.`
+      );
+    }
+
+    console.log(`GitHub relay SHA-256 verified: ${actualHash}`);
   } finally {
     fs.rmSync(zipPath, { force: true });
     // Artifacts are temporary; delete them immediately instead of consuming
@@ -357,8 +407,15 @@ async function downloadFile(url: string, destPath: string): Promise<void> {
         : err instanceof Error
           ? err.message
           : String(err);
-      throw new Error(`Could not connect to web.archive.org over HTTPS. ${causeMessage}`);
+
+      console.warn(
+        `[BTG] Direct Wayback connection failed; trying GitHub Actions relay: ${causeMessage}`
+      );
+
+      await downloadViaGitHubActions(url, destPath);
+      return;
     }
+
 
     if (response.status === 429) {
       await downloadViaGitHubActions(url, destPath);
@@ -380,34 +437,59 @@ async function downloadFile(url: string, destPath: string): Promise<void> {
   }
 }
 
+
+
 async function extractRar(rarPath: string, destDir: string): Promise<void> {
-  const tryExtract = (withPassword: boolean) =>
-    new Promise<void>((resolve, reject) => {
-      fs.mkdirSync(destDir, { recursive: true });
-      const args = ["-force-overwrite", "-output-directory", destDir];
-      if (withPassword) args.push("-password", PASSWORD);
-      args.push(rarPath);
-      const proc = spawn("unar", args);
-      let stderr = "";
-      proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
-      proc.stdout.on("data", () => {});
-      proc.on("close", (code) => {
-        const extracted = fs.existsSync(destDir) && fs.readdirSync(destDir).length > 0;
-        if (code === 0 || extracted) {
-          resolve();
-        } else {
-          reject(new Error(`unar exited ${code}: ${stderr.slice(-300)}`));
-        }
-      });
-      proc.on("error", reject);
+  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.mkdirSync(destDir, { recursive: true });
+
+  await new Promise<void>((resolve, reject) => {
+    console.log("[BTG] Extractor: unrar");
+    console.log("[BTG] Password configured:", Boolean(PASSWORD));
+    console.log("[BTG] Archive exists:", fs.existsSync(rarPath));
+    console.log("[BTG] Archive size:", fs.statSync(rarPath).size);
+    console.log("[BTG] Destination:", destDir);
+    const proc = spawn("unrar", [
+      "x",
+      "-o+",
+      `-p${PASSWORD}`,
+      rarPath,
+      `${destDir}${path.sep}`,
+    ]);
+
+    let stdout = "";
+    let stderr = "";
+
+    proc.stdout.on("data", (data: Buffer) => {
+      stdout += data.toString();
     });
 
-  try {
-    await tryExtract(true);
-  } catch {
-    await tryExtract(false);
-  }
+    proc.stderr.on("data", (data: Buffer) => {
+      stderr += data.toString();
+    });
+
+    proc.on("error", reject);
+
+    proc.on("close", (code) => {
+      console.log("[BTG] UnRAR exit code:", code);
+      console.log("[BTG] UnRAR stdout:", stdout);
+      console.log("[BTG] UnRAR stderr:", stderr);
+      if (code === 0) {
+        console.log("[BTG] RAR extraction completed successfully.");
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `UnRAR extraction failed (exit ${code}). ` +
+            `${stderr.slice(-1500)} ${stdout.slice(-1500)}`
+          )
+        );
+      }
+    });
+  });
 }
+
+
 
 function findFile(dir: string, filename: string): string | null {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -518,7 +600,21 @@ router.post("/fetch-info", async (req, res) => {
     const extractDir = path.join(tempDir, "extracted");
 
     const infoPath = findFile(extractDir, "info.txt");
-    if (!infoPath) { res.status(404).json({ error: "info.txt not found in archive" }); return; }
+    if (!infoPath)
+    {
+      console.error("[BTG] info.txt not found.");
+      console.error("[BTG] Extraction directory:", extractDir);
+      console.error("[BTG] Directory exists:", fs.existsSync(extractDir));
+
+      if (fs.existsSync(extractDir)) {
+        console.error(
+          "[BTG] Extracted entries:",
+          fs.readdirSync(extractDir, { recursive: true }).slice(0, 40)
+        );
+      }
+      res.status(404).json({ error: "info.txt not found in archive" });
+      return;
+    }
 
     const content = fs.readFileSync(infoPath, "utf-8");
     const { firstLine, sideALines } = parseInfoTxt(content);
@@ -540,8 +636,9 @@ router.post("/fetch-info", async (req, res) => {
     for (const f of mp3Files) {
       audioFiles.push({ name: path.relative(extractDir, f), ext: "mp3", bitDepth: 0 });
     }
-
+    console.log("[BTG] Sending fetch-info response. Audio files:", audioFiles.length);
     res.json({ url, firstLine, sideALines, imageBase64, audioFiles });
+    console.log("[BTG] fetch-info response sent.");
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     res.status(500).json({ error: message });
