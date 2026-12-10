@@ -61,6 +61,7 @@ jobs:
             cat relay-error.txt
             exit 1
           fi
+          sha256sum archive.rar | tee archive.rar.sha256
           rm -f relay-error.txt curl-error.txt
           echo "Downloaded ${size_bytes} bytes from Wayback."
 
@@ -72,6 +73,7 @@ jobs:
           path: |
             archive.rar
             relay-error.txt
+            archive.rar.sha256
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
