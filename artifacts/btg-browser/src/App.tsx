@@ -82,20 +82,49 @@ export default function App() {
     setDownloadError(null);
     setStatus("downloading");
     setMobileView("detail");
+    
     try {
       const res = await fetch(`${API_BASE}/fetch-info`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
       });
-      setStatus("extracting");
+
+      const startData = await res.json();
+
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error ?? "Request failed");
+        throw new Error(startData.error ?? "Request failed");
       }
-      const data: InfoResult = await res.json();
-      setInfo(data);
-      setStatus("ready");
+
+      if (!startData.jobId) {
+        throw new Error("Server did not return a job ID.");
+      }
+
+      setStatus("extracting");
+
+      while (true) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+
+        const statusRes = await fetch(
+          `${API_BASE}/fetch-info/status/${encodeURIComponent(startData.jobId)}`
+        );
+
+        const job = await statusRes.json();
+
+        if (!statusRes.ok) {
+          throw new Error(job.error ?? "Could not check processing status.");
+        }
+
+        if (job.status === "failed") {
+          throw new Error(job.error ?? "Archive processing failed.");
+        }
+
+        if (job.status === "completed") {
+          setInfo(job.data as InfoResult);
+          setStatus("ready");
+          return;
+        }
+      }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
       setStatus("error");

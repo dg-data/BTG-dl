@@ -28,6 +28,23 @@ let allowedUrlsCache: Set<string> | null = null;
 let waybackQueue: Promise<void> = Promise.resolve();
 let nextWaybackRequestAt = 0;
 
+type FetchInfoResult = {
+  url: string;
+  firstLine: string;
+  sideALines: string[];
+  imageBase64: string | null;
+  audioFiles: { name: string; ext: string; bitDepth: number }[];
+};
+
+type FetchInfoJob = {
+  jobId: string;
+  status: "processing" | "completed" | "failed";
+  result?: FetchInfoResult;
+  error?: string;
+};
+
+let fetchInfoJob: FetchInfoJob | null = null;
+
 function getAllowedUrls(): Set<string> {
   if (allowedUrlsCache) return allowedUrlsCache;
   const content = fs.readFileSync(LINKS_FILE, "utf-8");
@@ -590,59 +607,140 @@ async function convertFlacToVorbis(inputPath: string, outputPath: string): Promi
   });
 }
 
-router.post("/fetch-info", async (req, res) => {
+
+router.post("/fetch-info", (req, res) => {
   const { url } = req.body as { url?: string };
-  if (!url) { res.status(400).json({ error: "url is required" }); return; }
-  if (!isAllowedUrl(url)) { res.status(403).json({ error: "URL not in the allowed links list" }); return; }
 
-  try {
-    const { tempDir } = await downloadAndExtract(url);
-    const extractDir = path.join(tempDir, "extracted");
-
-    const infoPath = findFile(extractDir, "info.txt");
-    if (!infoPath)
-    {
-      console.error("[BTG] info.txt not found.");
-      console.error("[BTG] Extraction directory:", extractDir);
-      console.error("[BTG] Directory exists:", fs.existsSync(extractDir));
-
-      if (fs.existsSync(extractDir)) {
-        console.error(
-          "[BTG] Extracted entries:",
-          fs.readdirSync(extractDir, { recursive: true }).slice(0, 40)
-        );
-      }
-      res.status(404).json({ error: "info.txt not found in archive" });
-      return;
-    }
-
-    const content = fs.readFileSync(infoPath, "utf-8");
-    const { firstLine, sideALines } = parseInfoTxt(content);
-
-    let imageBase64: string | null = null;
-    const imgPath = findFile(extractDir, "folder.jpg") ?? findFile(extractDir, "Folder.jpg") ?? findFile(extractDir, "cover.jpg");
-    if (imgPath) {
-      imageBase64 = fs.readFileSync(imgPath).toString("base64");
-    }
-
-    const flacFiles = findAllByExt(extractDir, ".flac");
-    const mp3Files = findAllByExt(extractDir, ".mp3");
-
-    const audioFiles: { name: string; ext: string; bitDepth: number }[] = [];
-    for (const f of flacFiles) {
-      const bitDepth = await getFlacBitDepth(f);
-      audioFiles.push({ name: path.relative(extractDir, f), ext: "flac", bitDepth });
-    }
-    for (const f of mp3Files) {
-      audioFiles.push({ name: path.relative(extractDir, f), ext: "mp3", bitDepth: 0 });
-    }
-    console.log("[BTG] Sending fetch-info response. Audio files:", audioFiles.length);
-    res.json({ url, firstLine, sideALines, imageBase64, audioFiles });
-    console.log("[BTG] fetch-info response sent.");
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+  if (!url) {
+    res.status(400).json({ error: "url is required" });
+    return;
   }
+
+  if (!isAllowedUrl(url)) {
+    res.status(403).json({ error: "URL not in the allowed links list" });
+    return;
+  }
+
+  if (fetchInfoJob?.status === "processing") {
+    res.status(409).json({ error: "Another archive is currently processing." });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+
+  fetchInfoJob = {
+    jobId,
+    status: "processing",
+  };
+
+  // Respond immediately, before downloading or extracting.
+  res.status(202).json({ jobId });
+
+  setImmediate(() => {
+    void (async () => {
+      try {
+        const { tempDir } = await downloadAndExtract(url);
+        const extractDir = path.join(tempDir, "extracted");
+
+        const infoPath = findFile(extractDir, "info.txt");
+
+        if (!infoPath) {
+          throw new Error("info.txt not found in archive");
+        }
+
+        const content = fs.readFileSync(infoPath, "utf-8");
+        const { firstLine, sideALines } = parseInfoTxt(content);
+
+        let imageBase64: string | null = null;
+
+        const imgPath =
+          findFile(extractDir, "folder.jpg") ??
+          findFile(extractDir, "Folder.jpg") ??
+          findFile(extractDir, "cover.jpg");
+
+        if (imgPath) {
+          imageBase64 = fs.readFileSync(imgPath).toString("base64");
+        }
+
+        const flacFiles = findAllByExt(extractDir, ".flac");
+        const mp3Files = findAllByExt(extractDir, ".mp3");
+
+        const audioFiles: { name: string; ext: string; bitDepth: number }[] = [];
+
+        for (const f of flacFiles) {
+          const bitDepth = await getFlacBitDepth(f);
+          audioFiles.push({
+            name: path.relative(extractDir, f),
+            ext: "flac",
+            bitDepth,
+          });
+        }
+
+        for (const f of mp3Files) {
+          audioFiles.push({
+            name: path.relative(extractDir, f),
+            ext: "mp3",
+            bitDepth: 0,
+          });
+        }
+
+        const result: FetchInfoResult = {
+          url,
+          firstLine,
+          sideALines,
+          imageBase64,
+          audioFiles,
+        };
+
+        if (fetchInfoJob?.jobId === jobId) {
+          fetchInfoJob = {
+            jobId,
+            status: "completed",
+            result,
+          };
+        }
+
+        console.log("[BTG] Background fetch-info job completed:", jobId);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+
+        console.error("[BTG] Background fetch-info job failed:", message);
+
+        if (fetchInfoJob?.jobId === jobId) {
+          fetchInfoJob = {
+            jobId,
+            status: "failed",
+            error: message,
+          };
+        }
+      }
+    })();
+  });
+});
+
+router.get("/fetch-info/status/:jobId", (req, res) => {
+  if (!fetchInfoJob || fetchInfoJob.jobId !== req.params.jobId) {
+    res.status(404).json({ error: "Job not found." });
+    return;
+  }
+
+  if (fetchInfoJob.status === "processing") {
+    res.json({ status: "processing" });
+    return;
+  }
+
+  if (fetchInfoJob.status === "failed") {
+    res.status(500).json({
+      status: "failed",
+      error: fetchInfoJob.error ?? "Archive processing failed.",
+    });
+    return;
+  }
+
+  res.json({
+    status: "completed",
+    data: fetchInfoJob.result,
+  });
 });
 
 router.post("/download-opus", async (req, res) => {
