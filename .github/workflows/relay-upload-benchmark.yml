@@ -1,0 +1,184 @@
+name: BTG Relay Upload Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      codespaces_base_url:
+        description: Public Codespaces API base URL (without /api)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Benchmark 1, 2 and 4 parallel uploads
+        shell: bash
+        env:
+          CODESPACES_BASE_URL: ${{ inputs.codespaces_base_url }}
+          BTG_STREAM_SECRET: ${{ secrets.BTG_STREAM_SECRET }}
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import concurrent.futures
+          import hashlib
+          import hmac
+          import json
+          import os
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          BASE = os.environ["CODESPACES_BASE_URL"].rstrip("/")
+          SECRET = os.environ["BTG_STREAM_SECRET"]
+
+          parsed = urllib.parse.urlparse(BASE)
+          if (
+              parsed.scheme != "https"
+              or not parsed.hostname
+              or not parsed.hostname.endswith(".app.github.dev")
+              or parsed.path not in ("", "/")
+              or parsed.query
+              or parsed.fragment
+          ):
+              raise SystemExit("Invalid Codespaces base URL.")
+
+          if not SECRET:
+              raise SystemExit("BTG_STREAM_SECRET is missing.")
+
+          CHUNK_SIZE = 8 * 1024 * 1024
+          CHUNK_COUNT = 4
+          TOTAL_BYTES = CHUNK_SIZE * CHUNK_COUNT
+
+          def token(message):
+              return hmac.new(
+                  SECRET.encode(),
+                  message.encode(),
+                  hashlib.sha256,
+              ).hexdigest()
+
+          def upload_one(test_id, concurrency, index, chunk_path):
+              url = (
+                  f"{BASE}/api/relay-benchmark/"
+                  f"{test_id}/{concurrency}/{index}"
+              )
+
+              with open(chunk_path, "rb") as f:
+                  body = f.read()
+
+              headers = {
+                  "Content-Type": "application/octet-stream",
+                  "Authorization": "Bearer " + token(
+                      f"{test_id}:{concurrency}:{index}"
+                  ),
+              }
+
+              request = urllib.request.Request(
+                  url, data=body, headers=headers, method="POST"
+              )
+
+              started = time.perf_counter()
+
+              try:
+                  with urllib.request.urlopen(request, timeout=180) as response:
+                      result = json.loads(response.read().decode())
+                      elapsed = time.perf_counter() - started
+
+                      if response.status != 200 or not result.get("ok"):
+                          raise RuntimeError(f"Unexpected response: {result}")
+
+                      if result.get("bytes") != CHUNK_SIZE:
+                          raise RuntimeError(f"Wrong received size: {result}")
+
+                      return elapsed, result
+
+              except urllib.error.HTTPError as error:
+                  detail = error.read().decode(errors="replace")
+                  raise RuntimeError(
+                      f"Chunk {index} returned HTTP {error.code}: {detail}"
+                  ) from error
+
+          def cleanup(test_id):
+              url = f"{BASE}/api/relay-benchmark/{test_id}"
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": "Bearer " + token(
+                          f"{test_id}:cleanup"
+                      )
+                  },
+                  method="DELETE",
+              )
+
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      print("Cleanup:", response.read().decode())
+              except Exception as error:
+                  print("WARNING: benchmark cleanup failed:", error)
+
+          with tempfile.TemporaryDirectory() as temp_dir:
+              chunk_paths = []
+
+              print("Generating 32 MiB test payload...")
+              for index in range(CHUNK_COUNT):
+                  chunk_path = os.path.join(temp_dir, f"chunk-{index}.bin")
+                  with open(chunk_path, "wb") as f:
+                      f.write(os.urandom(CHUNK_SIZE))
+                  chunk_paths.append(chunk_path)
+
+              print("Payload ready. Starting benchmarks.")
+
+              for concurrency in (1, 2, 4):
+                  test_id = str(uuid.uuid4())
+                  print()
+                  print(f"=== Testing {concurrency} parallel connection(s) ===")
+
+                  started = time.perf_counter()
+
+                  try:
+                      with concurrent.futures.ThreadPoolExecutor(
+                          max_workers=concurrency
+                      ) as executor:
+                          futures = [
+                              executor.submit(
+                                  upload_one,
+                                  test_id,
+                                  concurrency,
+                                  index,
+                                  chunk_paths[index],
+                              )
+                              for index in range(CHUNK_COUNT)
+                          ]
+
+                          results = [future.result() for future in futures]
+
+                      wall_time = time.perf_counter() - started
+                      total_mib = TOTAL_BYTES / (1024 * 1024)
+                      speed = total_mib / wall_time
+
+                      for index, (elapsed, result) in enumerate(results):
+                          print(
+                              f"Chunk {index}: {result['bytes']} bytes; "
+                              f"{elapsed:.2f} seconds"
+                          )
+
+                      print(f"Connections: {concurrency}")
+                      print(f"Total bytes: {TOTAL_BYTES}")
+                      print(f"Wall time: {wall_time:.2f} seconds")
+                      print(f"Aggregate speed: {speed:.2f} MiB/s")
+
+                  finally:
+                      cleanup(test_id)
+
+          print()
+          print("All benchmark tests finished.")
+          PY

@@ -450,6 +450,167 @@ router.post("/relay-upload/:requestId", async (req, res) => {
   }
 });
 
+
+const RELAY_BENCHMARK_CHUNK_BYTES = 8 * 1024 * 1024;
+
+// Temporary endpoint for measuring concurrent Codespaces uploads.
+// Each chunk is written to its own file; the production relay is untouched.
+router.post(
+  "/relay-benchmark/:testId/:concurrency/:chunkIndex",
+  async (req, res) => {
+    const { testId } = req.params;
+    const concurrency = Number(req.params.concurrency);
+    const chunkIndex = Number(req.params.chunkIndex);
+
+    if (!STREAM_UPLOAD_SECRET) {
+      res.status(503).json({ error: "Relay secret is not configured." });
+      return;
+    }
+
+    if (
+      !/^[0-9a-f-]{36}$/i.test(testId) ||
+      ![1, 2, 4].includes(concurrency) ||
+      !Number.isInteger(chunkIndex) ||
+      chunkIndex < 0 ||
+      chunkIndex >= 4
+    ) {
+      res.status(400).json({ error: "Invalid benchmark parameters." });
+      return;
+    }
+
+    const suppliedToken =
+      req.headers.authorization?.replace(/^Bearer\s+/i, "") ?? "";
+
+    const expectedToken = crypto
+      .createHmac("sha256", STREAM_UPLOAD_SECRET)
+      .update(`${testId}:${concurrency}:${chunkIndex}`)
+      .digest("hex");
+
+    const supplied = Buffer.from(suppliedToken, "hex");
+    const expected = Buffer.from(expectedToken, "hex");
+
+    if (
+      supplied.length !== expected.length ||
+      !crypto.timingSafeEqual(supplied, expected)
+    ) {
+      res.status(401).json({ error: "Invalid benchmark authorization." });
+      return;
+    }
+
+    if (
+      (req.headers["content-type"] ?? "").split(";")[0].trim() !==
+      "application/octet-stream"
+    ) {
+      res.status(415).json({ error: "Expected application/octet-stream." });
+      return;
+    }
+
+    const contentLength = Number(req.headers["content-length"]);
+
+    if (contentLength !== RELAY_BENCHMARK_CHUNK_BYTES) {
+      res.status(400).json({ error: "Expected an 8 MiB test chunk." });
+      return;
+    }
+
+    const testDir = path.join(
+      os.tmpdir(),
+      "btg-relay-benchmark",
+      testId,
+      String(concurrency),
+    );
+
+    const chunkPath = path.join(testDir, `${chunkIndex}.part`);
+
+    let receivedBytes = 0;
+    const hash = crypto.createHash("sha256");
+
+    const guard = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        receivedBytes += chunk.length;
+
+        if (receivedBytes > RELAY_BENCHMARK_CHUNK_BYTES) {
+          callback(new Error("Benchmark chunk exceeds 8 MiB."));
+          return;
+        }
+
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+
+    try {
+      fs.mkdirSync(testDir, { recursive: true });
+
+      await pipeline(
+        req,
+        guard,
+        fs.createWriteStream(chunkPath, { flags: "wx" }),
+      );
+
+      if (receivedBytes !== RELAY_BENCHMARK_CHUNK_BYTES) {
+        throw new Error("Incomplete benchmark chunk.");
+      }
+
+      res.status(200).json({
+        ok: true,
+        chunkIndex,
+        bytes: receivedBytes,
+        sha256: hash.digest("hex"),
+      });
+    } catch (error) {
+      fs.rmSync(chunkPath, { force: true });
+
+      const message =
+        error instanceof Error ? error.message : String(error);
+
+      console.error("[BTG] Relay benchmark failed:", message);
+
+      if (!res.headersSent && !res.destroyed) {
+        res.status(400).json({ error: message });
+      }
+    }
+  },
+);
+
+// Remove all temporary files belonging to a benchmark run.
+router.delete("/relay-benchmark/:testId", (req, res) => {
+  const { testId } = req.params;
+
+  if (!STREAM_UPLOAD_SECRET || !/^[0-9a-f-]{36}$/i.test(testId)) {
+    res.status(400).json({ error: "Invalid benchmark cleanup request." });
+    return;
+  }
+
+  const suppliedToken =
+    req.headers.authorization?.replace(/^Bearer\s+/i, "") ?? "";
+
+  const expectedToken = crypto
+    .createHmac("sha256", STREAM_UPLOAD_SECRET)
+    .update(`${testId}:cleanup`)
+    .digest("hex");
+
+  const supplied = Buffer.from(suppliedToken, "hex");
+  const expected = Buffer.from(expectedToken, "hex");
+
+  if (
+    supplied.length !== expected.length ||
+    !crypto.timingSafeEqual(supplied, expected)
+  ) {
+    res.status(401).json({ error: "Invalid cleanup authorization." });
+    return;
+  }
+
+  const testDir = path.join(
+    os.tmpdir(),
+    "btg-relay-benchmark",
+    testId,
+  );
+
+  fs.rmSync(testDir, { recursive: true, force: true });
+
+  res.json({ ok: true, cleaned: true });
+});
+
 async function downloadViaGitHubActions(
   url: string,
   destPath: string,
