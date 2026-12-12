@@ -28,13 +28,14 @@ const STREAM_UPLOAD_SECRET = process.env.BTG_STREAM_SECRET?.trim();
 type ActiveRelayUpload = {
   destPath: string;
   tempPath: string;
+  chunkDir: string;
   expectedHash?: string;
   expectedSize?: number;
   chunkCount?: number;
-  nextChunkIndex: number;
   receivedBytes: number;
-  hash: ReturnType<typeof crypto.createHash>;
-  busy: boolean;
+  receivedChunks: Set<number>;
+  busyChunks: Set<number>;
+  finalizing: boolean;
 };
 
 const activeRelayUploads = new Map<string, ActiveRelayUpload>();
@@ -235,23 +236,22 @@ async function sleep(ms: number): Promise<void> {
 
 
 router.post("/relay-upload/:requestId", async (req, res) => {
-  const requestId = req.params.requestId;
-  const secret = STREAM_UPLOAD_SECRET;
+  const { requestId } = req.params;
 
-  if (!secret) {
-    res.status(503).json({ error: "Streaming relay is not configured." });
+  if (!STREAM_UPLOAD_SECRET) {
+    res.status(503).json({ error: "Relay secret is not configured." });
     return;
   }
 
   if (!/^[0-9a-f-]{36}$/i.test(requestId)) {
-    res.status(400).json({ error: "Invalid request ID." });
+    res.status(400).json({ error: "Invalid relay request ID." });
     return;
   }
 
   const upload = activeRelayUploads.get(requestId);
 
   if (!upload) {
-    res.status(404).json({ error: "No active relay request matches this ID." });
+    res.status(404).json({ error: "No active relay upload for this request." });
     return;
   }
 
@@ -259,7 +259,7 @@ router.post("/relay-upload/:requestId", async (req, res) => {
     req.headers.authorization?.replace(/^Bearer\s+/i, "") ?? "";
 
   const expectedToken = crypto
-    .createHmac("sha256", secret)
+    .createHmac("sha256", STREAM_UPLOAD_SECRET)
     .update(requestId)
     .digest("hex");
 
@@ -282,68 +282,56 @@ router.post("/relay-upload/:requestId", async (req, res) => {
     return;
   }
 
-  if (upload.busy) {
-    res.status(409).json({ error: "Another chunk is currently being received." });
-    return;
-  }
-
   const chunkIndex = Number(req.headers["x-chunk-index"]);
   const chunkCount = Number(req.headers["x-chunk-count"]);
   const expectedSize = Number(req.headers["x-archive-size"]);
-  const expectedHash = String(
-    req.headers["x-archive-sha256"] ?? "",
-  ).toLowerCase();
+  const contentLength = Number(req.headers["content-length"]);
+  const expectedHash = String(req.headers["x-archive-sha256"] ?? "")
+    .trim()
+    .toLowerCase();
 
   if (
-    !Number.isSafeInteger(chunkIndex) ||
-    !Number.isSafeInteger(chunkCount) ||
     !Number.isSafeInteger(expectedSize) ||
-    chunkIndex < 0 ||
-    chunkCount < 1 ||
-    expectedSize < 1 ||
+    expectedSize <= 0 ||
     expectedSize > MAX_RELAY_ARCHIVE_BYTES ||
     !/^[a-f0-9]{64}$/.test(expectedHash)
   ) {
-    res.status(400).json({ error: "Invalid chunk metadata." });
+    res.status(400).json({ error: "Invalid archive size or SHA-256." });
     return;
   }
 
-  const requiredChunkCount = Math.ceil(
+  const calculatedChunkCount = Math.ceil(
     expectedSize / MAX_RELAY_CHUNK_BYTES,
   );
 
   if (
-    chunkCount !== requiredChunkCount ||
+    !Number.isInteger(chunkCount) ||
+    chunkCount !== calculatedChunkCount ||
+    !Number.isInteger(chunkIndex) ||
+    chunkIndex < 0 ||
     chunkIndex >= chunkCount
   ) {
-    res.status(400).json({ error: "Invalid chunk count or index." });
+    res.status(400).json({ error: "Invalid chunk index or count." });
     return;
   }
 
+  const chunkOffset = chunkIndex * MAX_RELAY_CHUNK_BYTES;
   const expectedChunkSize = Math.min(
     MAX_RELAY_CHUNK_BYTES,
-    expectedSize - chunkIndex * MAX_RELAY_CHUNK_BYTES,
+    expectedSize - chunkOffset,
   );
 
-  const contentLength = Number(req.headers["content-length"]);
-
-  if (
-    Number.isFinite(contentLength) &&
-    contentLength > 0 &&
-    contentLength !== expectedChunkSize
-  ) {
-    res.status(400).json({ error: "Unexpected chunk size." });
-    return;
-  }
-
-  if (chunkIndex !== upload.nextChunkIndex) {
-    res.status(409).json({
-      error: `Expected chunk ${upload.nextChunkIndex}, received ${chunkIndex}.`,
+  if (contentLength !== expectedChunkSize) {
+    res.status(400).json({
+      error: `Invalid chunk size. Expected ${expectedChunkSize} bytes.`,
     });
     return;
   }
 
-  if (upload.nextChunkIndex === 0) {
+  // All chunks must describe the same archive.
+  // This assignment is synchronous, so simultaneous requests cannot
+  // interleave between the check and initialization.
+  if (upload.expectedHash === undefined) {
     upload.expectedHash = expectedHash;
     upload.expectedSize = expectedSize;
     upload.chunkCount = chunkCount;
@@ -352,90 +340,137 @@ router.post("/relay-upload/:requestId", async (req, res) => {
     upload.expectedSize !== expectedSize ||
     upload.chunkCount !== chunkCount
   ) {
-    res.status(400).json({ error: "Chunk metadata changed during upload." });
+    res.status(409).json({ error: "Archive metadata does not match." });
     return;
   }
 
-  upload.busy = true;
+  if (upload.finalizing) {
+    res.status(409).json({ error: "Archive assembly is already in progress." });
+    return;
+  }
 
-  let chunkBytes = 0;
+  if (
+    upload.receivedChunks.has(chunkIndex) ||
+    upload.busyChunks.has(chunkIndex)
+  ) {
+    res.status(409).json({ error: "This chunk was already received or is uploading." });
+    return;
+  }
 
-  const chunkGuard = new Transform({
+  upload.busyChunks.add(chunkIndex);
+
+  const chunkPath = path.join(upload.chunkDir, `${chunkIndex}.part`);
+  let receivedBytes = 0;
+
+  const guard = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
-      chunkBytes += chunk.length;
+      receivedBytes += chunk.length;
 
-      if (chunkBytes > expectedChunkSize) {
+      if (receivedBytes > expectedChunkSize) {
         callback(new Error("Chunk exceeds its expected size."));
         return;
       }
 
-      upload.hash.update(chunk);
       callback(null, chunk);
     },
   });
 
   try {
+    fs.mkdirSync(upload.chunkDir, { recursive: true });
+
     await pipeline(
       req,
-      chunkGuard,
-      fs.createWriteStream(upload.tempPath, {
-        flags: chunkIndex === 0 ? "wx" : "a",
-      }),
+      guard,
+      fs.createWriteStream(chunkPath, { flags: "wx" }),
     );
 
-    if (chunkBytes !== expectedChunkSize) {
+    if (receivedBytes !== expectedChunkSize) {
       throw new Error(
-        `Incomplete chunk ${chunkIndex}: received ${chunkBytes}, expected ${expectedChunkSize} bytes.`,
+        `Incomplete chunk ${chunkIndex}: received ${receivedBytes} of ${expectedChunkSize} bytes.`,
       );
     }
 
-    upload.receivedBytes += chunkBytes;
-    upload.nextChunkIndex += 1;
+    upload.receivedChunks.add(chunkIndex);
+    upload.receivedBytes += receivedBytes;
 
-    if (upload.nextChunkIndex < chunkCount) {
-      upload.busy = false;
+    console.log(
+      `[BTG] Relay chunk ${chunkIndex + 1}/${chunkCount} received (${receivedBytes} bytes).`,
+    );
 
+    // Acknowledge ordinary chunks immediately. The final request performs
+    // assembly after every chunk has arrived.
+    if (upload.receivedChunks.size !== chunkCount) {
       res.status(200).json({
         ok: true,
         completed: false,
         chunkIndex,
-        nextChunkIndex: upload.nextChunkIndex,
-        receivedBytes: upload.receivedBytes,
+        receivedChunks: upload.receivedChunks.size,
+        chunkCount,
       });
       return;
     }
 
+    upload.finalizing = true;
+
     if (upload.receivedBytes !== expectedSize) {
-      throw new Error("The assembled archive has an unexpected size.");
+      throw new Error(
+        `Archive byte count mismatch: received ${upload.receivedBytes} of ${expectedSize} bytes.`,
+      );
     }
 
-    const actualHash = upload.hash.digest("hex");
+    console.log(
+      `[BTG] All ${chunkCount} chunks received. Assembling archive in order.`,
+    );
+
+    const archiveHash = crypto.createHash("sha256");
+
+    for (let index = 0; index < chunkCount; index += 1) {
+      const currentChunkPath = path.join(
+        upload.chunkDir,
+        `${index}.part`,
+      );
+
+      const hashTransform = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          archiveHash.update(chunk);
+          callback(null, chunk);
+        },
+      });
+
+      await pipeline(
+        fs.createReadStream(currentChunkPath),
+        hashTransform,
+        fs.createWriteStream(upload.tempPath, {
+          flags: index === 0 ? "wx" : "a",
+        }),
+      );
+    }
+
+    const actualHash = archiveHash.digest("hex");
 
     if (actualHash !== expectedHash) {
-      throw new Error("The assembled archive failed SHA-256 verification.");
+      throw new Error(
+        `Archive SHA-256 mismatch. Expected ${expectedHash}, received ${actualHash}.`,
+      );
     }
 
     fs.renameSync(upload.tempPath, upload.destPath);
+
+    fs.rmSync(upload.chunkDir, { recursive: true, force: true });
     activeRelayUploads.delete(requestId);
 
     console.log(
-      `[BTG] Chunk relay completed: ${Math.round(upload.receivedBytes / 1024 / 1024)} MB; SHA-256 verified: ${actualHash}`,
+      `[BTG] Parallel relay completed and verified: ${Math.round(expectedSize / 1024 / 1024)} MB, SHA-256 ${actualHash}.`,
     );
 
     res.status(200).json({
       ok: true,
       completed: true,
-      size: upload.receivedBytes,
+      bytes: expectedSize,
       sha256: actualHash,
     });
   } catch (error) {
-    try {
-      fs.rmSync(upload.tempPath, { force: true });
-    } catch {
-      // Ignore cleanup errors.
-    }
-
-    activeRelayUploads.delete(requestId);
+    fs.rmSync(chunkPath, { force: true });
 
     const message =
       error instanceof Error ? error.message : String(error);
@@ -446,10 +481,9 @@ router.post("/relay-upload/:requestId", async (req, res) => {
       res.status(400).json({ error: message });
     }
   } finally {
-    upload.busy = false;
+    upload.busyChunks.delete(chunkIndex);
   }
 });
-
 
 const RELAY_BENCHMARK_CHUNK_BYTES = 8 * 1024 * 1024;
 
@@ -655,17 +689,20 @@ async function downloadViaGitHubActions(
   // Register before dispatch so the API is ready when the runner uploads.
   const tempPath = `${destPath}.${requestId}.part`;
 
+  const chunkDir = `${tempPath}.chunks`;
+
 fs.rmSync(tempPath, { force: true });
+fs.rmSync(chunkDir, { recursive: true, force: true });
 
 activeRelayUploads.set(requestId, {
   destPath,
   tempPath,
-  nextChunkIndex: 0,
+  chunkDir,
   receivedBytes: 0,
-  hash: crypto.createHash("sha256"),
-  busy: false,
+  receivedChunks: new Set<number>(),
+  busyChunks: new Set<number>(),
+  finalizing: false,
 });
-
   console.log(
     `[BTG] Starting direct GitHub Actions stream relay for ${repository}.`,
   );
@@ -748,10 +785,12 @@ activeRelayUploads.set(requestId, {
     console.log(
       `[BTG] Direct stream relay completed: ${Math.round(fs.statSync(destPath).size / 1024 / 1024)} MB.`,
     );
-  } finally {
+    } finally {
     const upload = activeRelayUploads.get(requestId);
+
     if (upload) {
       fs.rmSync(upload.tempPath, { force: true });
+      fs.rmSync(upload.chunkDir, { recursive: true, force: true });
       activeRelayUploads.delete(requestId);
     }
   }

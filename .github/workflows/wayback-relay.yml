@@ -155,7 +155,7 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           UPLOAD_URL: ${{ inputs.upload_url }}
           BTG_STREAM_SECRET: ${{ secrets.BTG_STREAM_SECRET }}
-        run: |
+                run: |
           set -euo pipefail
 
           if [ -z "$BTG_STREAM_SECRET" ]; then
@@ -176,13 +176,44 @@ jobs:
 
           mapfile -t chunks < <(printf '%s\n' archive.chunk.* | sort)
 
-          echo "Sending ${CHUNK_COUNT} chunks (${ARCHIVE_SIZE} bytes total)..."
+          echo "Sending ${CHUNK_COUNT} chunks (${ARCHIVE_SIZE} bytes total)."
+          echo "Upload concurrency: 8."
+
+          pids=()
+          batch_indices=()
+          failed=0
+
+          wait_for_batch() {
+            local position
+            local index
+
+            for position in "${!pids[@]}"; do
+              index="${batch_indices[$position]}"
+
+              if wait "${pids[$position]}"; then
+                echo "Chunk $((index + 1))/${CHUNK_COUNT} uploaded."
+                cat "upload-response-${index}.json"
+                echo
+              else
+                echo "Chunk $((index + 1))/${CHUNK_COUNT} failed."
+                failed=1
+              fi
+            done
+
+            pids=()
+            batch_indices=()
+
+            if [ "$failed" -ne 0 ]; then
+              echo "At least one chunk upload failed."
+              exit 1
+            fi
+          }
 
           for index in "${!chunks[@]}"; do
             chunk_file="${chunks[$index]}"
             chunk_size="$(stat -c '%s' "$chunk_file")"
 
-            echo "Uploading chunk $((index + 1))/${CHUNK_COUNT} (${chunk_size} bytes)..."
+            echo "Starting chunk $((index + 1))/${CHUNK_COUNT} (${chunk_size} bytes)..."
 
             curl --fail --show-error --silent \
               --connect-timeout 30 \
@@ -195,7 +226,19 @@ jobs:
               --header "X-Chunk-Index: ${index}" \
               --header "X-Chunk-Count: ${CHUNK_COUNT}" \
               --data-binary "@${chunk_file}" \
-              "$UPLOAD_URL"
+              "$UPLOAD_URL" \
+              > "upload-response-${index}.json" &
+
+            pids+=("$!")
+            batch_indices+=("$index")
+
+            if [ "${#pids[@]}" -eq 8 ]; then
+              wait_for_batch
+            fi
           done
 
-          echo "All ${CHUNK_COUNT} chunks were accepted by Codespaces."
+          if [ "${#pids[@]}" -gt 0 ]; then
+            wait_for_batch
+          fi
+
+          echo "All ${CHUNK_COUNT} chunks uploaded successfully."
