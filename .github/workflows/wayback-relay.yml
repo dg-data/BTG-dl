@@ -57,7 +57,7 @@ jobs:
           if (
             upload.protocol !== "https:" ||
             !upload.hostname.endsWith(".app.github.dev") ||
-            upload.pathname !== "/"
+            !/^\/api\/relay-upload\/[0-9a-f-]{36}$/i.test(upload.pathname)
           ) {
             throw new Error("Invalid Codespaces upload base URL.");
           }
