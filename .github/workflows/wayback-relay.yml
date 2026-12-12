@@ -155,7 +155,7 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           UPLOAD_URL: ${{ inputs.upload_url }}
           BTG_STREAM_SECRET: ${{ secrets.BTG_STREAM_SECRET }}
-                run: |
+        run: |
           set -euo pipefail
 
           if [ -z "$BTG_STREAM_SECRET" ]; then
