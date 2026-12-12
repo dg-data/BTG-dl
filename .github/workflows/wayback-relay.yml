@@ -63,34 +63,51 @@ jobs:
             throw new Error("Invalid Codespaces upload URL.");
           }
           NODE
-          echo "=== Wayback range diagnostic ==="
+          echo "=== Parallel Wayback range diagnostic ==="
 
-          probe_file="$(mktemp)"
-          probe_headers="$(mktemp)"
+          probe_dir="$(mktemp -d)"
+          chunk_bytes=1048576
 
-          set +e
-          curl --location --silent --show-error \
-            --range 0-1048575 \
-            --max-filesize 2097152 \
-            --connect-timeout 30 \
-            --max-time 45 \
-            --dump-header "$probe_headers" \
-            --output "$probe_file" \
-            --write-out \
-            'HTTP_STATUS=%{http_code}\nDOWNLOAD_SIZE=%{size_download}\nSPEED_BPS=%{speed_download}\nTIME_TOTAL=%{time_total}\n' \
-            "$ARCHIVE_URL"
-          probe_status=$?
-          set -e
+          start_time="$(date +%s)"
 
-          echo "CURL_EXIT_CODE=${probe_status}"
-          echo "RESPONSE_HEADERS:"
-          grep -iE '^(HTTP/|content-range:|content-length:|accept-ranges:|location:|retry-after:)' \
-            "$probe_headers" || true
-          echo "ACTUAL_BYTES=$(wc -c < "$probe_file")"
+          for i in 0 1 2 3; do
+            start=$((i * chunk_bytes))
+            end=$((start + chunk_bytes - 1))
 
-          rm -f "$probe_file" "$probe_headers"
+            curl --location --silent --show-error \
+              --range "${start}-${end}" \
+              --connect-timeout 30 \
+              --max-time 60 \
+              --output "${probe_dir}/body-${i}" \
+              --write-out \
+              "RANGE_${i} HTTP=%{http_code} BYTES=%{size_download} SPEED_BPS=%{speed_download} TIME=%{time_total}\n" \
+              "$ARCHIVE_URL" \
+              > "${probe_dir}/stats-${i}" &
 
-          echo "=== End range diagnostic ==="
+          done
+
+          wait
+
+          echo "RESULTS:"
+          cat "${probe_dir}"/stats-*
+
+          total_bytes=0
+          for file in "${probe_dir}"/body-*; do
+            total_bytes=$((total_bytes + $(wc -c < "$file")))
+          done
+
+          elapsed=$(( $(date +%s) - start_time ))
+
+          echo "TOTAL_BYTES=${total_bytes}"
+          echo "WALL_TIME_SECONDS=${elapsed}"
+
+          if [ "$elapsed" -gt 0 ]; then
+            echo "AGGREGATE_SPEED_BPS=$((total_bytes / elapsed))"
+          fi
+
+          rm -rf "$probe_dir"
+
+          echo "=== End parallel diagnostic ==="
           if ! curl --location --fail --show-error --silent \
             --retry 1 --retry-delay 8 --retry-connrefused \
             --connect-timeout 30 --max-time 900 \
