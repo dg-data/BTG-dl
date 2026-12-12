@@ -63,7 +63,34 @@ jobs:
             throw new Error("Invalid Codespaces upload URL.");
           }
           NODE
+          echo "=== Wayback range diagnostic ==="
 
+          probe_file="$(mktemp)"
+          probe_headers="$(mktemp)"
+
+          set +e
+          curl --location --silent --show-error \
+            --range 0-1048575 \
+            --max-filesize 2097152 \
+            --connect-timeout 30 \
+            --max-time 45 \
+            --dump-header "$probe_headers" \
+            --output "$probe_file" \
+            --write-out \
+            'HTTP_STATUS=%{http_code}\nDOWNLOAD_SIZE=%{size_download}\nSPEED_BPS=%{speed_download}\nTIME_TOTAL=%{time_total}\n' \
+            "$ARCHIVE_URL"
+          probe_status=$?
+          set -e
+
+          echo "CURL_EXIT_CODE=${probe_status}"
+          echo "RESPONSE_HEADERS:"
+          grep -iE '^(HTTP/|content-range:|content-length:|accept-ranges:|location:|retry-after:)' \
+            "$probe_headers" || true
+          echo "ACTUAL_BYTES=$(wc -c < "$probe_file")"
+
+          rm -f "$probe_file" "$probe_headers"
+
+          echo "=== End range diagnostic ==="
           if ! curl --location --fail --show-error --silent \
             --retry 1 --retry-delay 8 --retry-connrefused \
             --connect-timeout 30 --max-time 900 \
