@@ -4,7 +4,6 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
-import AdmZip from "adm-zip";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
@@ -21,9 +20,11 @@ if (!PASSWORD) {
 const MAX_ARCHIVE_CACHE_ENTRIES = 8;
 const WAYBACK_REQUEST_INTERVAL_MS = 5_000;
 const GITHUB_API = "https://api.github.com";
-const MAX_RELAY_ARTIFACT_BYTES = 500 * 1024 * 1024;
-const RELAY_TIMEOUT_MS = 20 * 60 * 1000;
+const MAX_RELAY_ARCHIVE_BYTES = 500 * 1024 * 1024;
+const RELAY_TIMEOUT_MS = 25 * 60 * 1000;
+const STREAM_UPLOAD_SECRET = process.env.BTG_STREAM_SECRET?.trim();
 
+const activeRelayUploads = new Map<string, string>();
 let allowedUrlsCache: Set<string> | null = null;
 let waybackQueue: Promise<void> = Promise.resolve();
 let nextWaybackRequestAt = 0;
@@ -100,13 +101,6 @@ type GitHubWorkflowRun = {
   conclusion: string | null;
   display_title: string;
   html_url: string;
-};
-
-type GitHubArtifact = {
-  id: number;
-  name: string;
-  expired: boolean;
-  size_in_bytes: number;
 };
 
 function findGitDirectory(): string | undefined {
@@ -226,169 +220,251 @@ async function sleep(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-async function downloadGitHubArtifact(
-  token: string,
-  repository: string,
-  artifact: GitHubArtifact,
-  zipPath: string,
+router.post("/relay-upload/:requestId", async (req, res) => {
+  const requestId = req.params.requestId;
+  const secret = STREAM_UPLOAD_SECRET;
+
+  if (!secret) {
+    res.status(503).json({ error: "Streaming relay is not configured." });
+    return;
+  }
+
+  if (!/^[0-9a-f-]{36}$/i.test(requestId)) {
+    res.status(400).json({ error: "Invalid request ID." });
+    return;
+  }
+
+  const destPath = activeRelayUploads.get(requestId);
+
+  if (!destPath) {
+    res.status(404).json({ error: "No active relay request matches this ID." });
+    return;
+  }
+
+  const suppliedToken = req.headers.authorization?.replace(/^Bearer\s+/i, "") ?? "";
+  const expectedToken = crypto
+    .createHmac("sha256", secret)
+    .update(requestId)
+    .digest("hex");
+
+  const supplied = Buffer.from(suppliedToken, "hex");
+  const expected = Buffer.from(expectedToken, "hex");
+
+  if (
+    supplied.length !== expected.length ||
+    !crypto.timingSafeEqual(supplied, expected)
+  ) {
+    res.status(401).json({ error: "Invalid relay authorization." });
+    return;
+  }
+
+  if (req.headers["content-type"] !== "application/octet-stream") {
+    res.status(415).json({ error: "Expected application/octet-stream." });
+    return;
+  }
+
+  const declaredLength = Number(req.headers["content-length"] ?? 0);
+
+  if (
+    declaredLength &&
+    (declaredLength <= 0 || declaredLength > MAX_RELAY_ARCHIVE_BYTES)
+  ) {
+    res.status(413).json({ error: "Archive size exceeds the 500 MB limit." });
+    return;
+  }
+
+  const expectedHash = String(req.headers["x-archive-sha256"] ?? "").toLowerCase();
+
+  if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
+    res.status(400).json({ error: "A valid X-Archive-SHA256 header is required." });
+    return;
+  }
+
+  const tempPath = `${destPath}.${requestId}.part`;
+  let receivedBytes = 0;
+  const hash = crypto.createHash("sha256");
+
+  const hasher = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      receivedBytes += chunk.length;
+
+      if (receivedBytes > MAX_RELAY_ARCHIVE_BYTES) {
+        callback(new Error("Archive exceeds the 500 MB limit."));
+        return;
+      }
+
+      hash.update(chunk);
+      callback(null, chunk);
+    },
+  });
+
+  try {
+    await pipeline(
+      req,
+      hasher,
+      fs.createWriteStream(tempPath, { flags: "wx" }),
+    );
+
+    const actualHash = hash.digest("hex");
+
+    if (receivedBytes <= 0) {
+      throw new Error("The uploaded archive was empty.");
+    }
+
+    if (actualHash !== expectedHash) {
+      throw new Error("The uploaded archive failed SHA-256 verification.");
+    }
+
+    fs.renameSync(tempPath, destPath);
+    activeRelayUploads.delete(requestId);
+
+    console.log(
+      `[BTG] Stream relay received ${Math.round(receivedBytes / 1024 / 1024)} MB; SHA-256 verified: ${actualHash}`,
+    );
+
+    res.status(200).json({
+      ok: true,
+      size: receivedBytes,
+      sha256: actualHash,
+    });
+  } catch (error) {
+    fs.rmSync(tempPath, { force: true });
+
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("[BTG] Stream relay upload failed:", message);
+
+    res.status(400).json({ error: message });
+  }
+});
+
+async function downloadViaGitHubActions(
+  url: string,
+  destPath: string,
 ): Promise<void> {
-  if (artifact.size_in_bytes > MAX_RELAY_ARTIFACT_BYTES) {
+  const token = process.env.BTG_GITHUB_TOKEN?.trim();
+
+  if (!token) {
     throw new Error(
-      `GitHub relay artifact is too large (${Math.round(artifact.size_in_bytes / 1024 / 1024)} MB). The limit is 500 MB.`,
+      "GitHub Actions fallback requires BTG_GITHUB_TOKEN in Codespaces secrets.",
     );
   }
 
-  const response = await fetch(
-    `${GITHUB_API}/repos/${repository}/actions/artifacts/${artifact.id}/zip`,
-    { headers: githubHeaders(token), redirect: "follow" },
-  );
-  if (!response.ok || !response.body) {
-    throw new Error(`Could not download the GitHub Actions artifact: ${response.status} ${response.statusText}`);
+  if (!STREAM_UPLOAD_SECRET) {
+    throw new Error(
+      "Direct streaming relay requires BTG_STREAM_SECRET in Codespaces secrets. Restart the Codespace after adding it.",
+    );
   }
 
-  let receivedBytes = 0;
-  const source = Readable.fromWeb(response.body as NodeReadableStream<Uint8Array>);
-  const limiter = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      receivedBytes += chunk.length;
-      if (receivedBytes > MAX_RELAY_ARTIFACT_BYTES) {
-        callback(new Error("GitHub relay artifact exceeded the 500 MB download limit."));
-      } else {
-        callback(null, chunk);
-      }
-    },
-  });
-  await pipeline(source, limiter, fs.createWriteStream(zipPath));
-}
+  const uploadBaseUrl = process.env.BTG_RELAY_UPLOAD_BASE_URL?.trim();
 
-async function downloadViaGitHubActions(url: string, destPath: string): Promise<void> {
-  const token = process.env.BTG_GITHUB_TOKEN?.trim();
-  if (!token) {
+  if (!uploadBaseUrl || !/^https:\/\/[^/]+$/i.test(uploadBaseUrl)) {
     throw new Error(
-      "Wayback returned 429. Automatic GitHub fallback is not configured yet: create a fine-grained GitHub token with Actions read/write permission and add it to Codespaces secrets as BTG_GITHUB_TOKEN, then restart the Codespace.",
+      "BTG_RELAY_UPLOAD_BASE_URL must be the HTTPS Codespaces port 3001 base URL, without a trailing path.",
     );
   }
 
   const repository = getGitHubRepository();
+
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
     throw new Error("BTG_GITHUB_REPOSITORY must use the owner/repo format.");
   }
+
   const ref = getGitHubRef();
   const requestId = crypto.randomUUID();
   const workflowName = `BTG Wayback relay ${requestId}`;
-  const artifactName = `btg-wayback-${requestId}`;
   const encodedRepo = repository.split("/").map(encodeURIComponent).join("/");
+  const uploadUrl =
+    `${uploadBaseUrl}/api/relay-upload/${requestId}`;
 
-  console.log(`Wayback returned 429; starting GitHub Actions relay for ${repository}.`);
-  await githubApi<void>(
-    token,
-    `/repos/${encodedRepo}/actions/workflows/wayback-relay.yml/dispatches`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ref, inputs: { archive_url: url, request_id: requestId } }),
-    },
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+
+  // Register before dispatch so the API is ready when the runner uploads.
+  activeRelayUploads.set(requestId, destPath);
+
+  console.log(
+    `[BTG] Starting direct GitHub Actions stream relay for ${repository}.`,
   );
 
-  const deadline = Date.now() + RELAY_TIMEOUT_MS;
-  let run: GitHubWorkflowRun | undefined;
-  while (Date.now() < deadline) {
-    if (!run) {
-      const query = new URLSearchParams({ event: "workflow_dispatch", branch: ref, per_page: "50" });
-      const result = await githubApi<{ workflow_runs: GitHubWorkflowRun[] }>(
-        token,
-        `/repos/${encodedRepo}/actions/workflows/wayback-relay.yml/runs?${query.toString()}`,
-      );
-      run = result.workflow_runs.find((candidate) => candidate.display_title === workflowName);
-    } else {
-      run = await githubApi<GitHubWorkflowRun>(
-        token,
-        `/repos/${encodedRepo}/actions/runs/${run.id}`,
-      );
-    }
-
-    if (run?.status === "completed") break;
-    await sleep(5_000);
-  }
-
-  if (!run) {
-    throw new Error("GitHub Actions did not start the Wayback download within 20 minutes.");
-  }
-  if (run.status !== "completed") {
-    throw new Error(`GitHub Actions Wayback download timed out. Check this run: ${run.html_url}`);
-  }
-
-  const artifactList = await githubApi<{ artifacts: GitHubArtifact[] }>(
-    token,
-    `/repos/${encodedRepo}/actions/runs/${run.id}/artifacts`,
-  );
-  const artifact = artifactList.artifacts.find((item) => item.name === artifactName && !item.expired);
-  if (!artifact) {
-    throw new Error(
-      `GitHub Actions finished (${run.conclusion ?? "unknown"}) but did not produce its download artifact. Check: ${run.html_url}`,
-    );
-  }
-
-  const zipPath = path.join(path.dirname(destPath), `${requestId}.artifact.zip`);
   try {
-    await downloadGitHubArtifact(token, repository, artifact, zipPath);
-    const zip = new AdmZip(zipPath);
-
-    if (run.conclusion !== "success") {
-      const errorEntry = zip.getEntry("relay-error.txt");
-      const detail = errorEntry?.getData().toString("utf-8").trim();
-      throw new Error(
-        `GitHub Actions could not download this archive${detail ? `: ${detail}` : ` (${run.conclusion ?? "failed"})`}. Check: ${run.html_url}`,
-      );
-    }
-
-    const archiveEntry = zip.getEntry("archive.rar");
-    if (!archiveEntry || archiveEntry.header.size <= 0) {
-      throw new Error(`GitHub Actions succeeded but its artifact did not contain archive.rar. Check: ${run.html_url}`);
-    }
-    if (archiveEntry.header.size > MAX_RELAY_ARTIFACT_BYTES) {
-      throw new Error("The downloaded RAR is larger than the 500 MB BTG relay limit.");
-    }
-    zip.extractEntryTo(archiveEntry, path.dirname(destPath), false, true);
-    if (!fs.existsSync(destPath) || fs.statSync(destPath).size === 0) {
-      throw new Error("The GitHub Actions artifact was downloaded, but archive.rar could not be extracted.");
-    }
-    console.log(`GitHub Actions relay downloaded ${Math.round(fs.statSync(destPath).size / 1024 / 1024)} MB.`);
-    const checksumEntry = zip.getEntry("archive.rar.sha256");
-
-    if (!checksumEntry) {
-      throw new Error("GitHub relay artifact is missing its SHA-256 checksum.");
-    }
-
-    const expectedHash = checksumEntry
-      .getData()
-      .toString("utf8")
-      .trim()
-      .split(/\s+/)[0];
-
-    const actualHash = crypto
-      .createHash("sha256")
-      .update(fs.readFileSync(destPath))
-      .digest("hex");
-
-    if (actualHash !== expectedHash) {
-      throw new Error(
-        `GitHub relay archive checksum mismatch. Expected ${expectedHash}, received ${actualHash}.`
-      );
-    }
-
-    console.log(`GitHub relay SHA-256 verified: ${actualHash}`);
-  } finally {
-    fs.rmSync(zipPath, { force: true });
-    // Artifacts are temporary; delete them immediately instead of consuming
-    // the repository's artifact-storage allowance until their expiry.
     await githubApi<void>(
       token,
-      `/repos/${encodedRepo}/actions/artifacts/${artifact.id}`,
-      { method: "DELETE" },
-    ).catch((error: unknown) => {
-      console.warn("Could not delete temporary GitHub relay artifact:", error);
-    });
+      `/repos/${encodedRepo}/actions/workflows/wayback-relay.yml/dispatches`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ref,
+          inputs: {
+            archive_url: url,
+            request_id: requestId,
+            upload_url: uploadUrl,
+          },
+        }),
+      },
+    );
+
+    const deadline = Date.now() + RELAY_TIMEOUT_MS;
+    let run: GitHubWorkflowRun | undefined;
+
+    while (Date.now() < deadline) {
+      if (!run) {
+        const query = new URLSearchParams({
+          event: "workflow_dispatch",
+          branch: ref,
+          per_page: "50",
+        });
+
+        const result = await githubApi<{
+          workflow_runs: GitHubWorkflowRun[];
+        }>(
+          token,
+          `/repos/${encodedRepo}/actions/workflows/wayback-relay.yml/runs?${query.toString()}`,
+        );
+
+        run = result.workflow_runs.find(
+          (candidate) => candidate.display_title === workflowName,
+        );
+      } else {
+        run = await githubApi<GitHubWorkflowRun>(
+          token,
+          `/repos/${encodedRepo}/actions/runs/${run.id}`,
+        );
+      }
+
+      if (run?.status === "completed") break;
+
+      await sleep(5_000);
+    }
+
+    if (!run) {
+      throw new Error(
+        "GitHub Actions did not start the Wayback download within 20 minutes.",
+      );
+    }
+
+    if (run.status !== "completed") {
+      throw new Error(
+        `GitHub Actions Wayback download timed out. Check: ${run.html_url}`,
+      );
+    }
+
+    if (run.conclusion !== "success") {
+      throw new Error(
+        `GitHub Actions streaming relay failed (${run.conclusion ?? "unknown"}). Check: ${run.html_url}`,
+      );
+    }
+
+    if (!fs.existsSync(destPath) || fs.statSync(destPath).size <= 0) {
+      throw new Error(
+        `GitHub Actions completed, but no archive was received by Codespaces. Check: ${run.html_url}`,
+      );
+    }
+
+    console.log(
+      `[BTG] Direct stream relay completed: ${Math.round(fs.statSync(destPath).size / 1024 / 1024)} MB.`,
+    );
+  } finally {
+    activeRelayUploads.delete(requestId);
   }
 }
 
