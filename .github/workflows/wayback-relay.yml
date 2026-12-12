@@ -1,3 +1,4 @@
+
 name: BTG Wayback download relay
 run-name: BTG Wayback relay ${{ inputs.request_id }}
 
@@ -13,7 +14,7 @@ on:
         required: true
         type: string
       upload_url:
-        description: Temporary authenticated Codespaces upload URL
+        description: Authenticated Codespaces upload endpoint
         required: true
         type: string
 
@@ -57,9 +58,9 @@ jobs:
           if (
             upload.protocol !== "https:" ||
             !upload.hostname.endsWith(".app.github.dev") ||
-            !/^\/api\/relay-upload\/[0-9a-f-]{36}$/i.test(upload.pathname)
+            upload.pathname !== `/api/relay-upload/${process.env.REQUEST_ID}`
           ) {
-            throw new Error("Invalid Codespaces upload base URL.");
+            throw new Error("Invalid Codespaces upload URL.");
           }
           NODE
 
@@ -86,7 +87,25 @@ jobs:
           echo "ARCHIVE_HASH=${archive_hash}" >> "$GITHUB_ENV"
           echo "ARCHIVE_SIZE=${size_bytes}" >> "$GITHUB_ENV"
 
-      - name: Stream archive directly to Codespaces
+      - name: Split archive into 8 MiB chunks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          split --bytes=8M --numeric-suffixes=0 --suffix-length=4 \
+            archive.rar archive.chunk.
+
+          mapfile -t chunks < <(printf '%s\n' archive.chunk.* | sort)
+
+          if [ "${#chunks[@]}" -eq 0 ]; then
+            echo "No archive chunks were created."
+            exit 1
+          fi
+
+          echo "CHUNK_COUNT=${#chunks[@]}" >> "$GITHUB_ENV"
+          echo "Created ${#chunks[@]} chunks."
+
+      - name: Stream chunks directly to Codespaces
         shell: bash
         env:
           REQUEST_ID: ${{ inputs.request_id }}
@@ -111,16 +130,28 @@ jobs:
             '
           )"
 
-          echo "Streaming ${ARCHIVE_SIZE} bytes to Codespaces..."
+          mapfile -t chunks < <(printf '%s\n' archive.chunk.* | sort)
 
-          curl --fail --show-error --silent \
-            --connect-timeout 30 \
-            --max-time 900 \
-            --request POST \
-            --header "Content-Type: application/octet-stream" \
-            --header "Authorization: Bearer ${token}" \
-            --header "X-Archive-SHA256: ${ARCHIVE_HASH}" \
-            --data-binary "@archive.rar" \
-            "${UPLOAD_URL%/}/api/relay-upload/${REQUEST_ID}"
+          echo "Sending ${CHUNK_COUNT} chunks (${ARCHIVE_SIZE} bytes total)..."
 
-          echo "Codespaces accepted the archive stream."
+          for index in "${!chunks[@]}"; do
+            chunk_file="${chunks[$index]}"
+            chunk_size="$(stat -c '%s' "$chunk_file")"
+
+            echo "Uploading chunk $((index + 1))/${CHUNK_COUNT} (${chunk_size} bytes)..."
+
+            curl --fail --show-error --silent \
+              --connect-timeout 30 \
+              --max-time 300 \
+              --request POST \
+              --header "Content-Type: application/octet-stream" \
+              --header "Authorization: Bearer ${token}" \
+              --header "X-Archive-SHA256: ${ARCHIVE_HASH}" \
+              --header "X-Archive-Size: ${ARCHIVE_SIZE}" \
+              --header "X-Chunk-Index: ${index}" \
+              --header "X-Chunk-Count: ${CHUNK_COUNT}" \
+              --data-binary "@${chunk_file}" \
+              "$UPLOAD_URL"
+          done
+
+          echo "All ${CHUNK_COUNT} chunks were accepted by Codespaces."

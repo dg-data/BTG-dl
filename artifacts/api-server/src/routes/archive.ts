@@ -21,10 +21,23 @@ const MAX_ARCHIVE_CACHE_ENTRIES = 8;
 const WAYBACK_REQUEST_INTERVAL_MS = 5_000;
 const GITHUB_API = "https://api.github.com";
 const MAX_RELAY_ARCHIVE_BYTES = 500 * 1024 * 1024;
+const MAX_RELAY_CHUNK_BYTES = 8 * 1024 * 1024;
 const RELAY_TIMEOUT_MS = 25 * 60 * 1000;
 const STREAM_UPLOAD_SECRET = process.env.BTG_STREAM_SECRET?.trim();
 
-const activeRelayUploads = new Map<string, string>();
+type ActiveRelayUpload = {
+  destPath: string;
+  tempPath: string;
+  expectedHash?: string;
+  expectedSize?: number;
+  chunkCount?: number;
+  nextChunkIndex: number;
+  receivedBytes: number;
+  hash: ReturnType<typeof crypto.createHash>;
+  busy: boolean;
+};
+
+const activeRelayUploads = new Map<string, ActiveRelayUpload>();
 let allowedUrlsCache: Set<string> | null = null;
 let waybackQueue: Promise<void> = Promise.resolve();
 let nextWaybackRequestAt = 0;
@@ -220,6 +233,7 @@ async function sleep(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
+
 router.post("/relay-upload/:requestId", async (req, res) => {
   const requestId = req.params.requestId;
   const secret = STREAM_UPLOAD_SECRET;
@@ -234,14 +248,16 @@ router.post("/relay-upload/:requestId", async (req, res) => {
     return;
   }
 
-  const destPath = activeRelayUploads.get(requestId);
+  const upload = activeRelayUploads.get(requestId);
 
-  if (!destPath) {
+  if (!upload) {
     res.status(404).json({ error: "No active relay request matches this ID." });
     return;
   }
 
-  const suppliedToken = req.headers.authorization?.replace(/^Bearer\s+/i, "") ?? "";
+  const suppliedToken =
+    req.headers.authorization?.replace(/^Bearer\s+/i, "") ?? "";
+
   const expectedToken = crypto
     .createHmac("sha256", secret)
     .update(requestId)
@@ -258,42 +274,102 @@ router.post("/relay-upload/:requestId", async (req, res) => {
     return;
   }
 
-  if (req.headers["content-type"] !== "application/octet-stream") {
+  if (
+    (req.headers["content-type"] ?? "").split(";")[0].trim() !==
+    "application/octet-stream"
+  ) {
     res.status(415).json({ error: "Expected application/octet-stream." });
     return;
   }
 
-  const declaredLength = Number(req.headers["content-length"] ?? 0);
+  if (upload.busy) {
+    res.status(409).json({ error: "Another chunk is currently being received." });
+    return;
+  }
+
+  const chunkIndex = Number(req.headers["x-chunk-index"]);
+  const chunkCount = Number(req.headers["x-chunk-count"]);
+  const expectedSize = Number(req.headers["x-archive-size"]);
+  const expectedHash = String(
+    req.headers["x-archive-sha256"] ?? "",
+  ).toLowerCase();
 
   if (
-    declaredLength &&
-    (declaredLength <= 0 || declaredLength > MAX_RELAY_ARCHIVE_BYTES)
+    !Number.isSafeInteger(chunkIndex) ||
+    !Number.isSafeInteger(chunkCount) ||
+    !Number.isSafeInteger(expectedSize) ||
+    chunkIndex < 0 ||
+    chunkCount < 1 ||
+    expectedSize < 1 ||
+    expectedSize > MAX_RELAY_ARCHIVE_BYTES ||
+    !/^[a-f0-9]{64}$/.test(expectedHash)
   ) {
-    res.status(413).json({ error: "Archive size exceeds the 500 MB limit." });
+    res.status(400).json({ error: "Invalid chunk metadata." });
     return;
   }
 
-  const expectedHash = String(req.headers["x-archive-sha256"] ?? "").toLowerCase();
+  const requiredChunkCount = Math.ceil(
+    expectedSize / MAX_RELAY_CHUNK_BYTES,
+  );
 
-  if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
-    res.status(400).json({ error: "A valid X-Archive-SHA256 header is required." });
+  if (
+    chunkCount !== requiredChunkCount ||
+    chunkIndex >= chunkCount
+  ) {
+    res.status(400).json({ error: "Invalid chunk count or index." });
     return;
   }
 
-  const tempPath = `${destPath}.${requestId}.part`;
-  let receivedBytes = 0;
-  const hash = crypto.createHash("sha256");
+  const expectedChunkSize = Math.min(
+    MAX_RELAY_CHUNK_BYTES,
+    expectedSize - chunkIndex * MAX_RELAY_CHUNK_BYTES,
+  );
 
-  const hasher = new Transform({
+  const contentLength = Number(req.headers["content-length"]);
+
+  if (
+    Number.isFinite(contentLength) &&
+    contentLength > 0 &&
+    contentLength !== expectedChunkSize
+  ) {
+    res.status(400).json({ error: "Unexpected chunk size." });
+    return;
+  }
+
+  if (chunkIndex !== upload.nextChunkIndex) {
+    res.status(409).json({
+      error: `Expected chunk ${upload.nextChunkIndex}, received ${chunkIndex}.`,
+    });
+    return;
+  }
+
+  if (upload.nextChunkIndex === 0) {
+    upload.expectedHash = expectedHash;
+    upload.expectedSize = expectedSize;
+    upload.chunkCount = chunkCount;
+  } else if (
+    upload.expectedHash !== expectedHash ||
+    upload.expectedSize !== expectedSize ||
+    upload.chunkCount !== chunkCount
+  ) {
+    res.status(400).json({ error: "Chunk metadata changed during upload." });
+    return;
+  }
+
+  upload.busy = true;
+
+  let chunkBytes = 0;
+
+  const chunkGuard = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
-      receivedBytes += chunk.length;
+      chunkBytes += chunk.length;
 
-      if (receivedBytes > MAX_RELAY_ARCHIVE_BYTES) {
-        callback(new Error("Archive exceeds the 500 MB limit."));
+      if (chunkBytes > expectedChunkSize) {
+        callback(new Error("Chunk exceeds its expected size."));
         return;
       }
 
-      hash.update(chunk);
+      upload.hash.update(chunk);
       callback(null, chunk);
     },
   });
@@ -301,39 +377,76 @@ router.post("/relay-upload/:requestId", async (req, res) => {
   try {
     await pipeline(
       req,
-      hasher,
-      fs.createWriteStream(tempPath, { flags: "wx" }),
+      chunkGuard,
+      fs.createWriteStream(upload.tempPath, {
+        flags: chunkIndex === 0 ? "wx" : "a",
+      }),
     );
 
-    const actualHash = hash.digest("hex");
-
-    if (receivedBytes <= 0) {
-      throw new Error("The uploaded archive was empty.");
+    if (chunkBytes !== expectedChunkSize) {
+      throw new Error(
+        `Incomplete chunk ${chunkIndex}: received ${chunkBytes}, expected ${expectedChunkSize} bytes.`,
+      );
     }
+
+    upload.receivedBytes += chunkBytes;
+    upload.nextChunkIndex += 1;
+
+    if (upload.nextChunkIndex < chunkCount) {
+      upload.busy = false;
+
+      res.status(200).json({
+        ok: true,
+        completed: false,
+        chunkIndex,
+        nextChunkIndex: upload.nextChunkIndex,
+        receivedBytes: upload.receivedBytes,
+      });
+      return;
+    }
+
+    if (upload.receivedBytes !== expectedSize) {
+      throw new Error("The assembled archive has an unexpected size.");
+    }
+
+    const actualHash = upload.hash.digest("hex");
 
     if (actualHash !== expectedHash) {
-      throw new Error("The uploaded archive failed SHA-256 verification.");
+      throw new Error("The assembled archive failed SHA-256 verification.");
     }
 
-    fs.renameSync(tempPath, destPath);
+    fs.renameSync(upload.tempPath, upload.destPath);
     activeRelayUploads.delete(requestId);
 
     console.log(
-      `[BTG] Stream relay received ${Math.round(receivedBytes / 1024 / 1024)} MB; SHA-256 verified: ${actualHash}`,
+      `[BTG] Chunk relay completed: ${Math.round(upload.receivedBytes / 1024 / 1024)} MB; SHA-256 verified: ${actualHash}`,
     );
 
     res.status(200).json({
       ok: true,
-      size: receivedBytes,
+      completed: true,
+      size: upload.receivedBytes,
       sha256: actualHash,
     });
   } catch (error) {
-    fs.rmSync(tempPath, { force: true });
+    try {
+      fs.rmSync(upload.tempPath, { force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
 
-    const message = error instanceof Error ? error.message : String(error);
-    console.error("[BTG] Stream relay upload failed:", message);
+    activeRelayUploads.delete(requestId);
 
-    res.status(400).json({ error: message });
+    const message =
+      error instanceof Error ? error.message : String(error);
+
+    console.error("[BTG] Chunk relay upload failed:", message);
+
+    if (!res.headersSent && !res.destroyed) {
+      res.status(400).json({ error: message });
+    }
+  } finally {
+    upload.busy = false;
   }
 });
 
@@ -379,7 +492,18 @@ async function downloadViaGitHubActions(
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
 
   // Register before dispatch so the API is ready when the runner uploads.
-  activeRelayUploads.set(requestId, destPath);
+  const tempPath = `${destPath}.${requestId}.part`;
+
+fs.rmSync(tempPath, { force: true });
+
+activeRelayUploads.set(requestId, {
+  destPath,
+  tempPath,
+  nextChunkIndex: 0,
+  receivedBytes: 0,
+  hash: crypto.createHash("sha256"),
+  busy: false,
+});
 
   console.log(
     `[BTG] Starting direct GitHub Actions stream relay for ${repository}.`,
@@ -464,7 +588,11 @@ async function downloadViaGitHubActions(
       `[BTG] Direct stream relay completed: ${Math.round(fs.statSync(destPath).size / 1024 / 1024)} MB.`,
     );
   } finally {
-    activeRelayUploads.delete(requestId);
+    const upload = activeRelayUploads.get(requestId);
+    if (upload) {
+      fs.rmSync(upload.tempPath, { force: true });
+      activeRelayUploads.delete(requestId);
+    }
   }
 }
 
