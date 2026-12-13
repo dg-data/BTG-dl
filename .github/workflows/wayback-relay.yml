@@ -264,6 +264,24 @@ jobs:
           echo "ARCHIVE_SIZE=${ARCHIVE_SIZE}" >> "$GITHUB_ENV"
           echo "CHUNK_COUNT=${CHUNK_COUNT}" >> "$GITHUB_ENV"
 
+      - name: Split archive into 8 MiB chunks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          split --bytes=8M --numeric-suffixes=0 --suffix-length=4 \
+            archive.rar archive.chunk.
+
+          mapfile -t chunks < <(printf '%s\n' archive.chunk.* | sort)
+
+          if [ "${#chunks[@]}" -eq 0 ]; then
+            echo "No archive chunks were created."
+            exit 1
+          fi
+
+          echo "CHUNK_COUNT=${#chunks[@]}" >> "$GITHUB_ENV"
+          echo "Created ${#chunks[@]} chunks."
+
       - name: Upload chunks sequentially to Codespaces
         shell: bash
         env:
