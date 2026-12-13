@@ -258,8 +258,8 @@ jobs:
 
           ARCHIVE_HASH="$(sha256sum archive.rar | awk '{print $1}')"
           echo "Wayback download completed successfully."
-          echo "ARCHIVE_HASH=${archive_hash}" >> "$GITHUB_ENV"
-          echo "ARCHIVE_SIZE=${size_bytes}" >> "$GITHUB_ENV"
+          echo "ARCHIVE_HASH=$ARCHIVE_HASH" >> "$GITHUB_ENV"
+          echo "ARCHIVE_SIZE=$ARCHIVE_SIZE" >> "$GITHUB_ENV"
           rm -rf "$CHUNK_DIR"
 
 
