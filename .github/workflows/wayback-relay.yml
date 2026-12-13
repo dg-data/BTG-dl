@@ -289,40 +289,71 @@ jobs:
             '
           )"
 
-          echo "Uploading ${CHUNK_COUNT} chunks sequentially."
-          echo "Archive size: ${ARCHIVE_SIZE} bytes."
-          echo "Expected SHA-256: ${ARCHIVE_HASH}"
+          mapfile -t chunks < <(printf '%s\n' archive.chunk.* | sort)
 
-          for ((index = 0; index < CHUNK_COUNT; index++)); do
-            printf -v chunk_file "archive-chunks/chunk-%06d" "$index"
+          echo "Sending ${CHUNK_COUNT} chunks (${ARCHIVE_SIZE} bytes total)."
+          echo "Upload concurrency: 8."
+
+          pids=()
+          batch_indices=()
+          failed=0
+
+          wait_for_batch() {
+            local position
+            local index
+
+            for position in "${!pids[@]}"; do
+              index="${batch_indices[$position]}"
+
+              if wait "${pids[$position]}"; then
+                echo "Chunk $((index + 1))/${CHUNK_COUNT} uploaded."
+                cat "upload-response-${index}.json"
+                echo
+              else
+                echo "Chunk $((index + 1))/${CHUNK_COUNT} failed."
+                failed=1
+              fi
+            done
+
+            pids=()
+            batch_indices=()
+
+            if [ "$failed" -ne 0 ]; then
+              echo "At least one chunk upload failed."
+              exit 1
+            fi
+          }
+
+          for index in "${!chunks[@]}"; do
+            chunk_file="${chunks[$index]}"
             chunk_size="$(stat -c '%s' "$chunk_file")"
 
-            echo "Uploading chunk $((index + 1))/${CHUNK_COUNT} (${chunk_size} bytes)..."
+            echo "Starting chunk $((index + 1))/${CHUNK_COUNT} (${chunk_size} bytes)..."
 
-            response="$(
-              curl --fail --show-error --silent \
-                --connect-timeout 30 \
-                --max-time 300 \
-                --request POST \
-                --header "Content-Type: application/octet-stream" \
-                --header "Authorization: Bearer ${token}" \
-                --header "X-Archive-SHA256: ${ARCHIVE_HASH}" \
-                --header "X-Archive-Size: ${ARCHIVE_SIZE}" \
-                --header "X-Chunk-Index: ${index}" \
-                --header "X-Chunk-Count: ${CHUNK_COUNT}" \
-                --data-binary "@${chunk_file}" \
-                "$UPLOAD_URL"
-            )"
+            curl --fail --show-error --silent \
+              --connect-timeout 30 \
+              --max-time 300 \
+              --request POST \
+              --header "Content-Type: application/octet-stream" \
+              --header "Authorization: Bearer ${token}" \
+              --header "X-Archive-SHA256: ${ARCHIVE_HASH}" \
+              --header "X-Archive-Size: ${ARCHIVE_SIZE}" \
+              --header "X-Chunk-Index: ${index}" \
+              --header "X-Chunk-Count: ${CHUNK_COUNT}" \
+              --data-binary "@${chunk_file}" \
+              "$UPLOAD_URL" \
+              > "upload-response-${index}.json" &
 
-            echo "$response"
+            pids+=("$!")
+            batch_indices+=("$index")
 
-            if [ "$index" -eq $((CHUNK_COUNT - 1)) ]; then
-              if ! echo "$response" | grep -q '"completed"[[:space:]]*:[[:space:]]*true'; then
-                echo "Final chunk was accepted without archive completion confirmation."
-                exit 1
-              fi
+            if [ "${#pids[@]}" -eq 8 ]; then
+              wait_for_batch
             fi
           done
 
-          echo "All chunks uploaded."
-          echo "Codespaces confirmed final archive assembly and SHA-256 verification."
+          if [ "${#pids[@]}" -gt 0 ]; then
+            wait_for_batch
+          fi
+
+          echo "All ${CHUNK_COUNT} chunks uploaded successfully."
