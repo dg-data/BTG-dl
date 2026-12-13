@@ -27,7 +27,8 @@ jobs:
     timeout-minutes: 25
 
     steps:
-      - name: Validate URL and download four parallel ranges
+      
+      - name: Validate inputs and download archive (4 parallel workers)
         shell: bash
         env:
           ARCHIVE_URL: ${{ inputs.archive_url }}
@@ -39,6 +40,7 @@ jobs:
           node <<'NODE'
           const archive = new URL(process.env.ARCHIVE_URL);
           const upload = new URL(process.env.UPLOAD_URL);
+          const requestId = process.env.REQUEST_ID;
 
           if (
             archive.hostname !== "web.archive.org" ||
@@ -51,33 +53,37 @@ jobs:
             throw new Error("The requested Wayback URL must point to a .rar archive.");
           }
 
-          if (!/^[0-9a-f-]{36}$/i.test(process.env.REQUEST_ID)) {
+          if (!/^[0-9a-f-]{36}$/i.test(requestId)) {
             throw new Error("Invalid relay request ID.");
           }
 
           if (
             upload.protocol !== "https:" ||
             !upload.hostname.endsWith(".app.github.dev") ||
-            upload.pathname !== `/api/relay-upload/${process.env.REQUEST_ID}`
+            upload.pathname !== `/api/relay-upload/${requestId}`
           ) {
             throw new Error("Invalid Codespaces upload URL.");
           }
           NODE
 
-          CHUNK_BYTES=$((8 * 1024 * 1024))
-          WORKERS=4
-          MAX_ARCHIVE_BYTES=$((500 * 1024 * 1024))
-          MAX_ATTEMPTS=4
+          CHUNK_SIZE=$((8 * 1024 * 1024))
+          MAX_ARCHIVE_SIZE=$((500 * 1024 * 1024))
+          CHUNK_DIR="wayback-download-chunks"
 
-          mkdir -p archive-chunks
+          rm -rf "$CHUNK_DIR"
+          mkdir -p "$CHUNK_DIR"
+          rm -f archive.rar
 
-          echo "Checking Wayback range support..."
+          echo "=== Checking Wayback Range support ==="
 
-          probe_headers="$(mktemp)"
-          probe_body="$(mktemp)"
+          probe_headers="$CHUNK_DIR/probe.headers"
+          probe_body="$CHUNK_DIR/probe.body"
 
-          probe_status="$(
-            curl --location --silent --show-error \
+          if ! probe_status="$(
+            curl \
+              --location \
+              --silent \
+              --show-error \
               --connect-timeout 30 \
               --max-time 90 \
               --range 0-0 \
@@ -85,77 +91,79 @@ jobs:
               --output "$probe_body" \
               --write-out '%{http_code}' \
               "$ARCHIVE_URL"
-          )"
-
-          content_range="$(
-            awk 'BEGIN { IGNORECASE=1 }
-              /^content-range:/ {
-                sub(/\r$/, "")
-                sub(/^[^:]*:[[:space:]]*/, "")
-                value=$0
-              }
-              END { print value }' "$probe_headers"
-          )"
-
-          rm -f "$probe_headers" "$probe_body"
-
-          if [ "$probe_status" != "206" ]; then
-            echo "Wayback did not honor the initial byte-range request."
-            echo "HTTP status: ${probe_status}"
+          )"; then
+            echo "Wayback range probe failed."
             exit 1
           fi
 
-          if [[ ! "$content_range" =~ ^bytes[[:space:]]0-0/([0-9]+)$ ]]; then
-            echo "Could not determine archive size from Content-Range."
-            echo "Received: ${content_range}"
+          content_range="$(
+            awk 'tolower($1)=="content-range:" {
+              sub(/\r$/, "")
+              sub(/^[^:]*:[[:space:]]*/, "")
+              value=$0
+            } END { print value }' "$probe_headers"
+          )"
+
+          if [[ "$probe_status" != "206" ]] ||
+             [[ ! "$content_range" =~ ^bytes[[:space:]]+0-0/([0-9]+)$ ]]; then
+            echo "Wayback did not provide a valid HTTP Range response."
+            echo "HTTP status: $probe_status"
+            echo "Content-Range: $content_range"
             exit 1
           fi
 
           ARCHIVE_SIZE="${BASH_REMATCH[1]}"
 
-          if [ "$ARCHIVE_SIZE" -le 0 ] || \
-             [ "$ARCHIVE_SIZE" -gt "$MAX_ARCHIVE_BYTES" ]; then
-            echo "Invalid archive size: ${ARCHIVE_SIZE} bytes."
+          if [[ ! "$ARCHIVE_SIZE" =~ ^[0-9]+$ ]] ||
+             (( ARCHIVE_SIZE <= 0 || ARCHIVE_SIZE > MAX_ARCHIVE_SIZE )); then
+            echo "Invalid archive size: $ARCHIVE_SIZE bytes."
             exit 1
           fi
 
-          CHUNK_COUNT=$(( (ARCHIVE_SIZE + CHUNK_BYTES - 1) / CHUNK_BYTES ))
+          if [[ "$(stat -c '%s' "$probe_body")" -ne 1 ]]; then
+            echo "Wayback range probe returned an unexpected body size."
+            exit 1
+          fi
 
-          echo "Archive size: ${ARCHIVE_SIZE} bytes"
+          CHUNK_COUNT=$(( (ARCHIVE_SIZE + CHUNK_SIZE - 1) / CHUNK_SIZE ))
+
+          echo "Archive size: $ARCHIVE_SIZE bytes"
           echo "Chunk size: 8 MiB"
-          echo "Chunk count: ${CHUNK_COUNT}"
-          echo "Parallel download workers: ${WORKERS}"
+          echo "Chunks: $CHUNK_COUNT"
+          echo "Download workers: 4"
 
           download_chunk() {
             local index="$1"
-            local start=$((index * CHUNK_BYTES))
-            local end=$((start + CHUNK_BYTES - 1))
-            local expected_bytes
+            local start=$((index * CHUNK_SIZE))
+            local end=$((start + CHUNK_SIZE - 1))
+            local expected_size
             local expected_range
             local chunk_file
             local header_file
-            local attempt
-            local status
             local actual_range
-            local actual_bytes
+            local actual_size
+            local status
+            local attempt
 
-            if [ "$end" -ge "$ARCHIVE_SIZE" ]; then
+            if (( end >= ARCHIVE_SIZE )); then
               end=$((ARCHIVE_SIZE - 1))
             fi
 
-            expected_bytes=$((end - start + 1))
+            expected_size=$((end - start + 1))
             expected_range="bytes ${start}-${end}/${ARCHIVE_SIZE}"
 
-            printf -v chunk_file "archive-chunks/chunk-%06d" "$index"
-            header_file="${chunk_file}.headers"
+            printf -v chunk_name '%06d' "$index"
+            chunk_file="$CHUNK_DIR/${chunk_name}.part"
+            header_file="$CHUNK_DIR/${chunk_name}.headers"
 
-            for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            for attempt in 1 2 3 4; do
               rm -f "$chunk_file" "$header_file"
 
-              echo "Worker downloading chunk ${index}/${CHUNK_COUNT}, attempt ${attempt}/${MAX_ATTEMPTS}."
-
-              status="$(
-                curl --location --silent --show-error \
+              if status="$(
+                curl \
+                  --location \
+                  --silent \
+                  --show-error \
                   --connect-timeout 30 \
                   --max-time 300 \
                   --range "${start}-${end}" \
@@ -163,106 +171,95 @@ jobs:
                   --output "$chunk_file" \
                   --write-out '%{http_code}' \
                   "$ARCHIVE_URL"
-              )" || status="000"
-
-              actual_range="$(
-                awk 'BEGIN { IGNORECASE=1 }
-                  /^content-range:/ {
+              )"; then
+                actual_range="$(
+                  awk 'tolower($1)=="content-range:" {
                     sub(/\r$/, "")
                     sub(/^[^:]*:[[:space:]]*/, "")
                     value=$0
-                  }
-                  END { print value }' "$header_file" 2>/dev/null || true
-              )"
+                  } END { print value }' "$header_file"
+                )"
 
-              actual_bytes=0
+                actual_size=0
+                if [[ -f "$chunk_file" ]]; then
+                  actual_size="$(stat -c '%s' "$chunk_file")"
+                fi
 
-              if [ -f "$chunk_file" ]; then
-                actual_bytes="$(stat -c '%s' "$chunk_file")"
+                if [[ "$status" == "206" ]] &&
+                   [[ "$actual_range" == "$expected_range" ]] &&
+                   [[ "$actual_size" -eq "$expected_size" ]]; then
+                  echo "Downloaded chunk $((index + 1))/$CHUNK_COUNT"
+                  return 0
+                fi
+
+                echo "Chunk $index attempt $attempt returned an invalid response."
+                echo "HTTP: $status; range: $actual_range; size: $actual_size"
+              else
+                echo "Chunk $index attempt $attempt failed."
               fi
 
-              rm -f "$header_file"
-
-              if [ "$status" = "206" ] && \
-                 [ "$actual_range" = "$expected_range" ] && \
-                 [ "$actual_bytes" -eq "$expected_bytes" ]; then
-                echo "Chunk ${index} downloaded successfully (${actual_bytes} bytes)."
-                return 0
-              fi
-
-              echo "Chunk ${index} failed: HTTP ${status}, received ${actual_bytes}/${expected_bytes} bytes."
-              echo "Expected Content-Range: ${expected_range}"
-              echo "Received Content-Range: ${actual_range}"
-
-              rm -f "$chunk_file"
-
-              if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
-                sleep $((attempt * 3))
-              fi
+              sleep "$attempt"
             done
 
-            echo "Chunk ${index} failed after ${MAX_ATTEMPTS} attempts."
+            echo "Chunk $index failed after 4 attempts."
             return 1
           }
 
-          worker_pids=()
+          download_worker() {
+            local worker_id="$1"
+            local index
 
-          for worker in $(seq 0 $((WORKERS - 1))); do
-            (
-              for ((index = worker; index < CHUNK_COUNT; index += WORKERS)); do
-                download_chunk "$index" || exit 1
-              done
-            ) &
+            for (( index=worker_id; index<CHUNK_COUNT; index+=4 )); do
+              download_chunk "$index"
+            done
+          }
 
-            worker_pids+=("$!")
+          echo "=== Downloading with 4 parallel workers ==="
+
+          pids=()
+
+          for worker_id in 0 1 2 3; do
+            download_worker "$worker_id" &
+            pids+=("$!")
           done
 
-          download_failed=0
+          failed=0
 
-          for pid in "${worker_pids[@]}"; do
+          for pid in "${pids[@]}"; do
             if ! wait "$pid"; then
-              download_failed=1
+              failed=1
             fi
           done
 
-          if [ "$download_failed" -ne 0 ]; then
-            echo "At least one range download failed."
+          if (( failed != 0 )); then
+            echo "At least one download worker failed."
             exit 1
           fi
 
-          echo "All range chunks downloaded successfully."
+          echo "=== Reassembling archive ==="
 
-          # Verify every chunk exists and has its expected length.
-          for ((index = 0; index < CHUNK_COUNT; index++)); do
-            start=$((index * CHUNK_BYTES))
-            expected_bytes=$CHUNK_BYTES
+          : > archive.rar
 
-            if [ $((start + expected_bytes)) -gt "$ARCHIVE_SIZE" ]; then
-              expected_bytes=$((ARCHIVE_SIZE - start))
-            fi
-
-            printf -v chunk_file "archive-chunks/chunk-%06d" "$index"
-
-            if [ ! -f "$chunk_file" ] || \
-               [ "$(stat -c '%s' "$chunk_file")" -ne "$expected_bytes" ]; then
-              echo "Chunk ${index} is missing or has an invalid size."
-              exit 1
-            fi
+          for (( index=0; index<CHUNK_COUNT; index++ )); do
+            printf -v chunk_name '%06d' "$index"
+            cat "$CHUNK_DIR/${chunk_name}.part" >> archive.rar
           done
 
-          # Hash the complete archive in the correct byte order.
-          ARCHIVE_HASH="$(
-            for ((index = 0; index < CHUNK_COUNT; index++)); do
-              printf -v chunk_file "archive-chunks/chunk-%06d" "$index"
-              cat "$chunk_file"
-            done | sha256sum | awk '{print $1}'
-          )"
+          actual_size="$(stat -c '%s' archive.rar)"
 
-          echo "Archive SHA-256: ${ARCHIVE_HASH}"
+          if [[ "$actual_size" -ne "$ARCHIVE_SIZE" ]]; then
+            echo "Archive size verification failed."
+            echo "Expected: $ARCHIVE_SIZE"
+            echo "Received: $actual_size"
+            exit 1
+          fi
 
-          echo "ARCHIVE_HASH=${ARCHIVE_HASH}" >> "$GITHUB_ENV"
-          echo "ARCHIVE_SIZE=${ARCHIVE_SIZE}" >> "$GITHUB_ENV"
-          echo "CHUNK_COUNT=${CHUNK_COUNT}" >> "$GITHUB_ENV"
+          echo "=== Download verification ==="
+          sha256sum archive.rar
+          echo "Wayback download completed successfully."
+
+          rm -rf "$CHUNK_DIR"
+
 
       - name: Split archive into 8 MiB chunks
         shell: bash
@@ -282,7 +279,7 @@ jobs:
           echo "CHUNK_COUNT=${#chunks[@]}" >> "$GITHUB_ENV"
           echo "Created ${#chunks[@]} chunks."
 
-      - name: Upload chunks sequentially to Codespaces
+      - name: Stream chunks directly to Codespaces
         shell: bash
         env:
           REQUEST_ID: ${{ inputs.request_id }}
