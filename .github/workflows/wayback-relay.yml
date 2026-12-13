@@ -255,7 +255,8 @@ jobs:
           fi
 
           echo "=== Download verification ==="
-          sha256sum archive.rar
+
+          ARCHIVE_HASH="$(sha256sum archive.rar | awk '{print $1}')"
           echo "Wayback download completed successfully."
           echo "ARCHIVE_HASH=${archive_hash}" >> "$GITHUB_ENV"
           echo "ARCHIVE_SIZE=${size_bytes}" >> "$GITHUB_ENV"
