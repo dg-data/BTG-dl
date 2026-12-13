@@ -74,43 +74,43 @@ jobs:
           mkdir -p "$CHUNK_DIR"
           rm -f archive.rar
 
-          # echo "=== Checking Wayback Range support ==="
+          echo "=== Checking Wayback Range support ==="
 
-          # probe_headers="$CHUNK_DIR/probe.headers"
-          # probe_body="$CHUNK_DIR/probe.body"
+          probe_headers="$CHUNK_DIR/probe.headers"
+          probe_body="$CHUNK_DIR/probe.body"
 
-          # if ! probe_status="$(
-          #  curl \
-          #    --location \
-          #    --silent \
-          #    --show-error \
-          #    --connect-timeout 30 \
-          #    --max-time 90 \
-          #    --range 0-0 \
-          #    --dump-header "$probe_headers" \
-          #    --output "$probe_body" \
-          #    --write-out '%{http_code}' \
-          #    "$ARCHIVE_URL"
-          # )"; then
-          #  echo "Wayback range probe failed."
-          #  exit 1
-          # fi
+          if ! probe_status="$(
+            curl \
+              --location \
+              --silent \
+              --show-error \
+              --connect-timeout 30 \
+              --max-time 90 \
+              --range 0-0 \
+              --dump-header "$probe_headers" \
+              --output "$probe_body" \
+              --write-out '%{http_code}' \
+              "$ARCHIVE_URL"
+          )"; then
+            echo "Wayback range probe failed."
+            exit 1
+          fi
 
-          # content_range="$(
-          #  awk 'tolower($1)=="content-range:" {
-          #    sub(/\r$/, "")
-          #    sub(/^[^:]*:[[:space:]]*/, "")
-          #    value=$0
-          #  } END { print value }' "$probe_headers"
-          # )"
+          content_range="$(
+            awk 'tolower($1)=="content-range:" {
+              sub(/\r$/, "")
+              sub(/^[^:]*:[[:space:]]*/, "")
+              value=$0
+            } END { print value }' "$probe_headers"
+          )"
 
-          # if [[ "$probe_status" != "206" ]] ||
-          #   [[ ! "$content_range" =~ ^bytes[[:space:]]+0-0/([0-9]+)$ ]]; then
-          #  echo "Wayback did not provide a valid HTTP Range response."
-          #  echo "HTTP status: $probe_status"
-          #  echo "Content-Range: $content_range"
-          #  exit 1
-          # fi
+          if [[ "$probe_status" != "206" ]] ||
+             [[ ! "$content_range" =~ ^bytes[[:space:]]+0-0/([0-9]+)$ ]]; then
+            echo "Wayback did not provide a valid HTTP Range response."
+            echo "HTTP status: $probe_status"
+            echo "Content-Range: $content_range"
+            exit 1
+          fi
 
           ARCHIVE_SIZE="${BASH_REMATCH[1]}"
 
@@ -120,10 +120,10 @@ jobs:
             exit 1
           fi
 
-          # if [[ "$(stat -c '%s' "$probe_body")" -ne 1 ]]; then
-          #  echo "Wayback range probe returned an unexpected body size."
-          #  exit 1
-          # fi
+          if [[ "$(stat -c '%s' "$probe_body")" -ne 1 ]]; then
+            echo "Wayback range probe returned an unexpected body size."
+            exit 1
+          fi
 
           CHUNK_COUNT=$(( (ARCHIVE_SIZE + CHUNK_SIZE - 1) / CHUNK_SIZE ))
 
