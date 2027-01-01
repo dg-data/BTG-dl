@@ -23,14 +23,14 @@ permissions:
 
 jobs:
   download:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
-      - name: GNU tools
-        run: |
-          brew install bash coreutils
-          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+      - name: Show details
+        env:
+          URL: ${{ inputs.archive_url }}
+        run: curl -sSL -r 0-0 -D - "$URL" | head -c 3000
       - name: Validate inputs and download archive (4 parallel workers)
         shell: bash
         env:
